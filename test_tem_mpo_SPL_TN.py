@@ -689,6 +689,18 @@ def reduced_rho(vec_mps, support, n):
     return rho_split.transpose(perm).reshape(2 ** k, 2 ** k)
 
 
+def vec_identity_mps(n):
+    """vec(I^{otimes n}) as a phys-4 product MPS (bond 1 everywhere).
+
+    vec(I) = (1, 0, 0, 1) per site.  Contracting this against a vec(rho) MPS
+    with expect_B_rho_tn gives Tr[rho] -- the truncation diagnostic that used
+    to be read off the diagonal of a dense reduced density matrix."""
+    a_edge = np.array([1, 0, 0, 1], dtype=complex).reshape(1, 4)
+    a_mid  = np.array([1, 0, 0, 1], dtype=complex).reshape(1, 1, 4)
+    return qtn.MatrixProductState([a_edge] + [a_mid] * (n - 2) + [a_edge],
+                                  shape="lrp")
+
+
 def expect_B_rho_tn(vec_B, vec_rho, n):
     """Tr[B rho] via TN contraction (no dense 2^n materialisation).
 
@@ -719,28 +731,46 @@ def expect_B_rho_tn(vec_B, vec_rho, n):
 # 7. Observable, PTM eigenvalues, SIC sampling, shadow estimators
 # ---------------------------------------------------------------------------
 OBS_SUPPORT = obs_support(OBSERVABLE)
-H_sup = obs_dense_on_support(OBSERVABLE, OBS_SUPPORT)
 
-rho_obs_ideal = reduced_rho(vec_ideal, OBS_SUPPORT, NQUBITS)
-rho_obs_noisy = reduced_rho(vec_noisy, OBS_SUPPORT, NQUBITS)
-rho_obs_mitig = reduced_rho(vec_mitig, OBS_SUPPORT, NQUBITS)
-print(f"\nrho_{OBS_SUPPORT} trace (ideal): {np.trace(rho_obs_ideal).real:.6f}")
-print(f"rho_{OBS_SUPPORT} trace (noisy): {np.trace(rho_obs_noisy).real:.6f}")
-print(f"rho_{OBS_SUPPORT} trace (mitig): {np.trace(rho_obs_mitig).real:.6f}")
+# Every exact reference value below is a TN contraction against the vec(rho)
+# MPS -- Tr[A rho] via expect_B_rho_tn -- so nothing of size 4^|support| is
+# built.  The previous route went reduced_rho(...) -> dense (2^k, 2^k) matrix,
+# which is exponential in the observable's support: fine for |supp| = 2, but
+# 4^10 entries for a global observable such as Z^{otimes 10}.  reduced_rho
+# itself is retained for the small-support dense cross-check further down.
+vec_I_mps   = vec_identity_mps(NQUBITS)
+vec_A_terms = [vec_observable_mps([(1.0, ps)], NQUBITS)
+               for _, ps in OBS_PAULI_TERMS]     # bond-1 vec(P_i), coeff 1
+
+
+def trace_of(vec_rho):
+    """Tr[rho] via TN contraction; deviation from 1.0 is truncation error."""
+    return expect_B_rho_tn(vec_I_mps, vec_rho, NQUBITS).real
+
+
+def expect_A(vec_rho):
+    """<A> = Tr[A rho] for the full observable A, via TN contraction."""
+    return expect_B_rho_tn(vec_A, vec_rho, NQUBITS).real
+
+
+print(f"\nTr[rho] (ideal): {trace_of(vec_ideal):.6f}")
+print(f"Tr[rho] (noisy): {trace_of(vec_noisy):.6f}")
+print(f"Tr[rho] (mitig): {trace_of(vec_mitig):.6f}")
 
 # Per-term ideal expectations and SPL PTM eigenvalues; cached for the
 # DEPTH=1 sanity check and the 1/ev shadow estimator below.
-obs_terms_sup = obs_terms_on_support(OBSERVABLE, OBS_SUPPORT)
-per_term_ideal = [np.trace(P @ rho_obs_ideal).real for P, _ in obs_terms_sup]
+obs_terms_sup   = obs_terms_on_support(OBSERVABLE, OBS_SUPPORT)
+per_term_ideal  = [expect_B_rho_tn(vt, vec_ideal, NQUBITS).real
+                   for vt in vec_A_terms]
 per_term_spl_ev = [
     spl_eigenvalue("".join(p for _, p in term),
                    tuple(q for q, _ in term), generators, NQUBITS)
     for _, term in OBSERVABLE
 ]
 
-exp_ideal = np.trace(H_sup @ rho_obs_ideal).real
-exp_noisy = np.trace(H_sup @ rho_obs_noisy).real
-exp_mitig = np.trace(H_sup @ rho_obs_mitig).real
+exp_ideal = expect_A(vec_ideal)
+exp_noisy = expect_A(vec_noisy)
+exp_mitig = expect_A(vec_mitig)
 
 # TEM map should classically recover <A>_ideal up to truncation error.
 delta_mitig = abs(exp_mitig - exp_ideal)
@@ -822,6 +852,10 @@ def shadow_decomposed(outcomes, dual, terms):
     return (val / len(outcomes)).real
 
 
+# Dense reference arm.  Both of these cost 4^|support| and are the reason a
+# global observable currently cannot be run; step (b)/(c) replaces the
+# estimator and gates this block to small supports.
+rho_obs_noisy = reduced_rho(vec_noisy, OBS_SUPPORT, NQUBITS)
 probs = sic_probs_on_support(rho_obs_noisy)
 raw_terms = [(P, c) for P, c in obs_terms_sup]
 
