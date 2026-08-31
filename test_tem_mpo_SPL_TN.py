@@ -44,6 +44,15 @@ COMPRESS_BOND = 16          # max bond for vec(rho) MPS during MPO sweeps
 # Both routes feed the same per-shot sampler (`sample_outcomes_tn` +
 # `eval_xi`).
 VEC_B_METHOD = "mpo"
+
+# Single-qubit IC-POVM used for the shots.  "sic" is the symmetric
+# tetrahedral frame; "pauli" is the paper's randomised Pauli measurement with
+# tunable basis probabilities (p_x, p_y, p_z), which is what makes a
+# heavy-weight observable such as Z^{otimes 10} statistically affordable.
+# See build_povm_frame below.  Paper Fig. 3 uses (0.001, 0.001, 0.998).
+POVM_KIND = "pauli"                       # "sic" | "pauli"
+PAULI_BASIS_PROBS = (0.001, 0.001, 0.998)  # (p_x, p_y, p_z); must sum to 1
+
 rng = np.random.default_rng(SEED)
 
 I2 = np.eye(2, dtype=complex)
@@ -735,14 +744,99 @@ predicted_noisy = sum(ev * c * e_id for (c, _), ev, e_id
                       in zip(OBSERVABLE, per_term_spl_ev, per_term_ideal))
 
 
-sic_dirs = np.array([
-    [0, 0, 1],
-    [2 * np.sqrt(2) / 3, 0, -1 / 3],
-    [-np.sqrt(2) / 3,  np.sqrt(6) / 3, -1 / 3],
-    [-np.sqrt(2) / 3, -np.sqrt(6) / 3, -1 / 3],
-])
-PI = np.array([(I2 + v[0] * X + v[1] * Y + v[2] * Z) / 4 for v in sic_dirs])
-DUAL = np.array([6 * Pk - I2 for Pk in PI])
+# --- Single-qubit IC-POVM frame -------------------------------------------
+# Two frames are available, selected by POVM_KIND at the top of the file.
+#
+# "sic"    Tetrahedral SIC-POVM, 4 rank-1 effects PI_k = (I + n_k.sigma)/4
+#          with duals D_k = 6 PI_k - I.  Symmetric: every Pauli direction is
+#          measured equally well, so the per-qubit second moment
+#          E_k[(Tr[D_k sigma_a])^2] = 3 for every a.  A weight-w Pauli
+#          therefore costs 3^w in variance -- 3^10 = 59049 for Z^{otimes 10}.
+#
+# "pauli"  Randomised Pauli measurement, paper Appendix A Eqs. (A.2)-(A.4):
+#              PI_{a,+-} = p_a |a,+->< a,+-|,   a in {x, y, z}
+#              D_{a,+-}  = (I +- sigma_a / p_a) / 2
+#          Informationally complete for any p_a > 0, so TEM stays unbiased,
+#          but the variance is now *tunable*: the per-qubit second moment for
+#          an observable factor sigma_a is 1/p_a.  Biasing the basis choice
+#          towards the observable's own basis is how the paper makes the
+#          weight-10 observable of its Fig. 3 affordable -- it uses
+#          (p_x, p_y, p_z) = (0.001, 0.001, 0.998), giving 1/p_z^10 = 1.02
+#          instead of 3^10.
+#
+# The price is symmetric: a sigma_x factor then costs 1/p_x = 1000.  The
+# frame must be matched to where the *back-propagated* observable
+# B = M^dag(A) actually has weight, which at DEPTH > 1 is not the same place
+# as A -- see the per-frame diagnostics printed below.
+
+def build_povm_frame(kind, basis_probs):
+    """Return (effects, duals) for the chosen single-qubit IC-POVM.
+
+    effects[k], duals[k] are 2x2 complex; k indexes outcomes (4 for "sic",
+    6 for "pauli")."""
+    if kind == "sic":
+        dirs = np.array([
+            [0, 0, 1],
+            [2 * np.sqrt(2) / 3, 0, -1 / 3],
+            [-np.sqrt(2) / 3,  np.sqrt(6) / 3, -1 / 3],
+            [-np.sqrt(2) / 3, -np.sqrt(6) / 3, -1 / 3],
+        ])
+        eff = np.array([(I2 + v[0] * X + v[1] * Y + v[2] * Z) / 4 for v in dirs])
+        dua = np.array([6 * Pk - I2 for Pk in eff])
+        return eff, dua
+
+    if kind == "pauli":
+        px, py, pz = basis_probs
+        if not np.isclose(px + py + pz, 1.0):
+            raise ValueError(f"basis probs must sum to 1, got {px+py+pz}")
+        if min(px, py, pz) <= 0.0:
+            raise ValueError("every basis prob must be > 0 for IC")
+        eff, dua = [], []
+        for sigma, pa in ((X, px), (Y, py), (Z, pz)):
+            w, v = np.linalg.eigh(sigma)            # w = [-1, +1]
+            for col, sgn in ((1, +1.0), (0, -1.0)):
+                ket = v[:, col]
+                eff.append(pa * np.outer(ket, ket.conj()))
+                dua.append(0.5 * (I2 + sgn * sigma / pa))
+        return np.array(eff), np.array(dua)
+
+    raise ValueError(f"unknown POVM_KIND {kind!r}; use 'sic' or 'pauli'")
+
+
+PI, DUAL = build_povm_frame(POVM_KIND, PAULI_BASIS_PROBS)
+N_OUTCOMES = len(PI)
+
+# Frame sanity: completeness sum_k PI_k = I, and the linear-inversion
+# (frame) condition rho = sum_k Tr[rho PI_k] D_k on a random qubit state.
+assert np.allclose(PI.sum(axis=0), I2), "POVM effects do not sum to I"
+_rt = np.array([[0.6, 0.2 - 0.3j], [0.2 + 0.3j, 0.4]], dtype=complex)
+_rec = sum(np.trace(PI[k] @ _rt) * DUAL[k] for k in range(N_OUTCOMES))
+assert np.allclose(_rec, _rt, atol=1e-12), "duals fail the frame condition"
+
+# Per-qubit second moment E_k[(Tr[D_k sigma_a])^2] at the maximally mixed
+# state: the factor by which each sigma_a in a Pauli term multiplies the
+# shadow variance.  This is what makes or breaks a heavy-weight observable.
+_mom = {}
+for _nm, _sig in (("X", X), ("Y", Y), ("Z", Z)):
+    _mom[_nm] = float(sum(np.trace(PI[k] @ (I2 / 2)).real
+                          * np.trace(DUAL[k] @ _sig).real ** 2
+                          for k in range(N_OUTCOMES)))
+print(f"\nIC-POVM frame: {POVM_KIND!r} with {N_OUTCOMES} outcomes"
+      + (f", (p_x, p_y, p_z) = {PAULI_BASIS_PROBS}" if POVM_KIND == "pauli" else ""))
+print("  per-qubit variance factor per Pauli letter: "
+      + ", ".join(f"{k}={v:.4g}" for k, v in _mom.items()))
+_pred = 1.0
+for _c, _ps in OBS_PAULI_TERMS:
+    _t = 1.0
+    for _ch in _ps:
+        if _ch != "I":
+            _t *= _mom[_ch]
+    _pred = max(_pred, _t)
+print(f"  => predicted shadow norm, heaviest term of A: {np.sqrt(_pred):.4g}"
+      f"   [governs the RAW arm]")
+print("     NB this is computed from A.  The MITIGATED arm's variance is set by"
+      "\n     B = M^dag(A), which at DEPTH > 1 carries Pauli weight A does not"
+      "\n     -- compare against the empirical shadow norms reported below.")
 
 # ---------------------------------------------------------------------------
 # 7c. Paper-style per-shot TN shadow estimator (Appendix D 3 of 2307.11740)
@@ -807,14 +901,15 @@ def mps_to_lrp_arrays(mps, n):
     return arrays
 
 
-def build_sic_sampler(vec_rho, n):
-    """Pre-process vec(rho) for sequential SIC outcome sampling.
-    Returns (A_pi, R) where A_pi[q] has shape (4, l_q, r_q) — vec(rho)[q]
+def build_povm_sampler(vec_rho, n):
+    """Pre-process vec(rho) for sequential IC-POVM outcome sampling.
+    Returns (A_pi, R) where A_pi[q] has shape (n_out, l_q, r_q) — vec(rho)[q]
     with phys leg contracted onto vec(PI[k])^* for each k — and R[q] has
     shape (l_q,) — the right environment with vec(I) marginalised on
     sites q..n-1.  Pre-computed once, used per shot."""
     vec_I = np.array([1.0, 0.0, 0.0, 1.0], dtype=complex)
-    PI_conj = np.stack([PI[k].ravel().conj() for k in range(4)])     # (4, 4)
+    PI_conj = np.stack([PI[k].ravel().conj()
+                        for k in range(N_OUTCOMES)])   # (n_out, 4)
     arrays = mps_to_lrp_arrays(vec_rho, n)
     A_pi = [np.einsum('lrp,kp->klr', A, PI_conj) for A in arrays]
     A_I = [np.einsum('lrp,p->lr', A, vec_I) for A in arrays]
@@ -832,7 +927,8 @@ def build_xi_kernel(vec_B, n):
     Step 1) and then contracted with vec(DUAL[k]) for each k.
     Per-shot ξ_k(s) = chain-product of BT_dual[q][k_q(s)]."""
     perm = np.array([0, 2, 1, 3])
-    DUAL_vec = np.stack([DUAL[k].ravel() for k in range(4)])         # (4, 4)
+    DUAL_vec = np.stack([DUAL[k].ravel()
+                         for k in range(N_OUTCOMES)])  # (n_out, 4)
     M = DUAL_vec[:, perm]                          # M[k, beta] = vec(D_k)[perm[beta]]
     arrays = mps_to_lrp_arrays(vec_B, n)
     return [np.einsum('lrp,kp->klr', A, M) for A in arrays]
@@ -856,7 +952,8 @@ def sample_outcomes_tn(A_pi, R, n, n_shots, rng):
         probs = (tmp @ R[q + 1]).real                           # (S, 4)
         probs = np.clip(probs, 0.0, None)
         sums = probs.sum(axis=1, keepdims=True)
-        probs = np.where(sums > 0.0, probs / sums, np.full_like(probs, 0.25))
+        probs = np.where(sums > 0.0, probs / sums,
+                         np.full_like(probs, 1.0 / probs.shape[1]))
         # Inverse-CDF sampling, per row.
         cum = probs.cumsum(axis=1)
         u = rng.random(n_shots) * cum[:, -1]
@@ -886,7 +983,7 @@ def eval_xi(BT_dual, ks):
 
 print("\nPaper-style per-shot TN shadow (polynomial-cost sequential MPS "
       "sampling) ...")
-A_pi, R_env = build_sic_sampler(vec_noisy, NQUBITS)
+A_pi, R_env = build_povm_sampler(vec_noisy, NQUBITS)
 BT_dual_B = build_xi_kernel(vec_B, NQUBITS)   # mitigated:  B = M^dag(A)
 BT_dual_A = build_xi_kernel(vec_A, NQUBITS)   # raw:        A itself
 print(f"  Pre-computed sampler arrays (vec_rho bond <= {vec_noisy.max_bond()},"
