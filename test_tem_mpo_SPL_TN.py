@@ -13,24 +13,33 @@ Cross-checked against the dense reference in test_tem_mpo_SPL.py.
 import numpy as np
 import matplotlib.pyplot as plt
 
-import qibo
-from qibo import models, gates
 import quimb.tensor as qtn
 
 
 # ---------------------------------------------------------------------------
 # 0. Setup
 # ---------------------------------------------------------------------------
-qibo.set_backend(backend="qibotn", platform="quimb")
-backend = qibo.get_backend()
-backend.configure_tn_simulation(ansatz="mps", max_bond_dimension=32)
-
 NQUBITS = 10
-DEPTH = 1                   # number of (RY layer + CZ chain) layers
+
+# Which circuit to run.
+#   "tfim"  -- paper Fig. 3(a): one-dimensional transverse-field Ising Trotter
+#              step.  DEPTH is derived as 4 * N_TROTTER noise-bearing
+#              sub-layers (see make_tfim_trotter_layers).
+#   "ry_cz" -- the original random-angle RY layer + CZ chain, kept for
+#              regression against every earlier result in this repo.
+CIRCUIT   = "tfim"          # "tfim" | "ry_cz"
+N_TROTTER = 2               # Trotter steps            (tfim only)
+TFIM_H, TFIM_J, TFIM_DT = 1.0, 0.5236, 0.5   # paper Fig. 3 caption
+RY_CZ_DEPTH = 1             # number of RY+CZ layers   (ry_cz only)
 N_SHOTS = 1000000
 N_TRIALS = 10
 SEED = 42
-COMPRESS_BOND = 16          # max bond for vec(rho) MPS during MPO sweeps
+# Max bond for the vec(rho) MPS during MPO sweeps.  This is the only cost
+# knob left in the pipeline, and it is circuit-dependent: the ideal vec(rho)
+# bond of the TFIM circuit grows by ~x4 per Trotter step (4, 16, 64, 256 for
+# 1..4 steps), so chi = 16 silently destroys anything past step 2.  Watch the
+# Tr[rho] diagnostic -- it is 1 for an untruncated state.
+COMPRESS_BOND = 128
 
 # Which Form-B route to use to build vec(B) = M^dag(A) for the per-shot
 # estimator Tr[D_k · B]:
@@ -112,48 +121,171 @@ def obs_to_pauli_strings(obs, n):
 
 
 # ---------------------------------------------------------------------------
-# 1. qibo circuit -> quimb MPS
+# 1. Circuits, as lists of layers
 # ---------------------------------------------------------------------------
-def make_circuit(n, seed=SEED, depth=DEPTH):
+def rx_matrix(theta):
+    c, s_ = np.cos(theta / 2), np.sin(theta / 2)
+    return np.array([[c, -1j * s_], [-1j * s_, c]], dtype=complex)
+
+
+def ry_matrix(theta):
+    c, s_ = np.cos(theta / 2), np.sin(theta / 2)
+    return np.array([[c, -s_], [s_, c]], dtype=complex)
+
+
+def rz_matrix(theta):
+    return np.array([[np.exp(-1j * theta / 2), 0],
+                     [0, np.exp(1j * theta / 2)]], dtype=complex)
+
+
+CZ_MATRIX   = np.diag([1.0, 1.0, 1.0, -1.0]).astype(complex)
+CNOT_MATRIX = np.array([[1, 0, 0, 0],
+                        [0, 1, 0, 0],
+                        [0, 0, 0, 1],
+                        [0, 0, 1, 0]], dtype=complex)   # control q0, target q1
+
+
+def even_links(n):
+    return [(q, q + 1) for q in range(0, n - 1, 2)]
+
+
+def odd_links(n):
+    return [(q, q + 1) for q in range(1, n - 1, 2)]
+
+
+def make_ry_cz_layers(n, depth, gens, seed=SEED):
+    """Legacy circuit: per layer, a random-angle RY on every qubit followed by
+    an ascending CZ chain.  One noise channel `gens` after every layer."""
     rng_c = np.random.default_rng(seed)
-    c = models.Circuit(n)
+    layers = []
     for _ in range(depth):
         angles = rng_c.uniform(0, 2 * np.pi, n)
-        for i, a in enumerate(angles):
-            c.add(gates.RY(i, a))
-        for i in range(n - 1):
-            c.add(gates.CZ(i, i + 1))
-    return c
+        ops  = [("1q", q, ry_matrix(a)) for q, a in enumerate(angles)]
+        ops += [("2q", q, q + 1, CZ_MATRIX) for q in range(n - 1)]
+        layers.append({"ops": ops, "gens": gens, "name": "ry+cz"})
+    return layers
 
 
-qibo_circ = make_circuit(NQUBITS)
-print(qibo_circ)
+def make_tfim_trotter_layers(n, n_steps, h, J, dt, gens_even, gens_odd):
+    """Paper Fig. 3(a): one Trotter step of the 1-D transverse-field Ising
+    model, as four noise-bearing sub-layers.
 
-circ_q = backend._qibo_circuit_to_quimb(qibo_circ, quimb_circuit_type=qtn.CircuitMPS)
-psi_ideal = circ_q.psi.copy()
-print(f"Ideal MPS bond dim: {psi_ideal.max_bond()}")
+    Per Trotter step the caption specifies an R_X(2 h dt) on every qubit plus
+    two distinct pairwise ZZ-rotation blocks (even links, then odd links),
+    "each consisting of two repeated cnot layers intervened by the unitary
+    rotation R_Z(-2 J dt)".  Using the identity
+
+        exp(-i phi Z_c Z_t / 2) = CNOT_{c->t} . RZ(phi)_t . CNOT_{c->t}
+
+    a ZZ block is CNOT-layer, RZ-layer, CNOT-layer.  The caption further says
+    each *unique* cnot layer is followed by its own sparse Pauli-Lindblad
+    channel -- noise model 1 after every even-link cnot layer, noise model 2
+    after every odd-link one.  Splitting the step at those four cnot layers
+    gives the layer decomposition below, which is exactly the granularity the
+    M_l = V_l M_{l-1} V_l^-1 Lambda_l^-1 recursion needs.
+
+        sub-layer 1:  RX(2h dt) all qubits, CNOT(even)          -> noise 1
+        sub-layer 2:  RZ(-2J dt) on even targets, CNOT(even)    -> noise 1
+        sub-layer 3:  CNOT(odd)                                 -> noise 2
+        sub-layer 4:  RZ(-2J dt) on odd targets, CNOT(odd)      -> noise 2
+
+    The RX layer is placed first within the step (a Trotter ordering choice;
+    the caption does not fix it).
+    """
+    theta_x = 2.0 * h * dt
+    phi_z   = -2.0 * J * dt
+    ev, od  = even_links(n), odd_links(n)
+    layers  = []
+    for _ in range(n_steps):
+        layers.append({
+            "ops": [("1q", q, rx_matrix(theta_x)) for q in range(n)]
+                   + [("2q", c, t, CNOT_MATRIX) for c, t in ev],
+            "gens": gens_even, "name": "RX + cnot(even)"})
+        layers.append({
+            "ops": [("1q", t, rz_matrix(phi_z)) for _c, t in ev]
+                   + [("2q", c, t, CNOT_MATRIX) for c, t in ev],
+            "gens": gens_even, "name": "RZ + cnot(even)"})
+        layers.append({
+            "ops": [("2q", c, t, CNOT_MATRIX) for c, t in od],
+            "gens": gens_odd,  "name": "cnot(odd)"})
+        layers.append({
+            "ops": [("1q", t, rz_matrix(phi_z)) for _c, t in od]
+                   + [("2q", c, t, CNOT_MATRIX) for c, t in od],
+            "gens": gens_odd,  "name": "RZ + cnot(odd)"})
+    return layers
 
 
 # ---------------------------------------------------------------------------
 # 3. SPL noise model
 # ---------------------------------------------------------------------------
-SINGLE_RATES = {"X": 0.015, "Y": 0.015, "Z": 0.020}
-DOUBLE_RATE = 0.025
+# Legacy rates, used only by the ry+cz circuit.
+LEGACY_SINGLE_RATES = {"X": 0.015, "Y": 0.015, "Z": 0.020}
+LEGACY_DOUBLE_RATE  = 0.025
+
+# Paper Appendix O.  The jump operator sigma_alpha carries the noise map
+# exp[lambda_alpha (sigma_alpha . sigma_alpha - .)], i.e. exactly the
+# convention used by build_generator_mpo.  For the 10-qubit Trotter example
+# the rates are drawn as
+#     weight-1 (X_q, Y_q, Z_q on every qubit):        N(0.001,  0.0009)
+#     weight-2 (all 9 P(x)Q on every chain edge):     N(0.0004, 0.0006)
+# with negative draws reset to zero.  That is 3n + 9(n-1) = 111 generators for
+# n = 10, matching the "111 decoherence rates" the paper quotes; the same
+# formula gives 1191 for the n = 100 stabiliser example, also as quoted.
+# The paper's own tables are not published ("available upon request"), so the
+# rates here are an independent draw from the stated distributions: the noise
+# is statistically equivalent, not identical.
+APPO_SINGLE = (0.001, 0.0009)      # (mean, sd)
+APPO_DOUBLE = (0.0004, 0.0006)
+PAULI_LETTERS = ("X", "Y", "Z")
+
+
+def _finalise(gens):
+    for g in gens:
+        g["w"]   = 0.5 * (1 + np.exp(-2 * g["lambda"]))
+        g["eig"] = np.exp(-2 * g["lambda"])
+    return gens
 
 
 def make_spl_generators(n, rng_):
+    """Legacy generator set: 3n weight-1 plus one ZZ per edge (39 for n=10)."""
     gens = []
     for q in range(n):
-        for P in ("X", "Y", "Z"):
-            r = SINGLE_RATES[P] * rng_.uniform(0.7, 1.3)
+        for P in PAULI_LETTERS:
+            r = LEGACY_SINGLE_RATES[P] * rng_.uniform(0.7, 1.3)
             gens.append({"sites": (q,), "paulis": (P,), "lambda": float(r)})
     for q in range(n - 1):
-        r = DOUBLE_RATE * rng_.uniform(0.7, 1.3)
-        gens.append({"sites": (q, q + 1), "paulis": ("Z", "Z"), "lambda": float(r)})
-    for g in gens:
-        g["w"] = 0.5 * (1 + np.exp(-2 * g["lambda"]))
-        g["eig"] = np.exp(-2 * g["lambda"])
-    return gens
+        r = LEGACY_DOUBLE_RATE * rng_.uniform(0.7, 1.3)
+        gens.append({"sites": (q, q + 1), "paulis": ("Z", "Z"),
+                     "lambda": float(r)})
+    return _finalise(gens)
+
+
+def make_spl_generators_appendixO(n, rng_,
+                                  single=APPO_SINGLE, double=APPO_DOUBLE):
+    """Full SPL generator set of paper Appendix O: 3n weight-1 generators and
+    all 9 two-qubit Paulis on each nearest-neighbour edge."""
+    m1, s1 = single
+    m2, s2 = double
+    gens = []
+    for q in range(n):
+        for P in PAULI_LETTERS:
+            r = max(0.0, float(rng_.normal(m1, s1)))
+            gens.append({"sites": (q,), "paulis": (P,), "lambda": r})
+    for q in range(n - 1):
+        for P in PAULI_LETTERS:
+            for Q in PAULI_LETTERS:
+                r = max(0.0, float(rng_.normal(m2, s2)))
+                gens.append({"sites": (q, q + 1), "paulis": (P, Q),
+                             "lambda": r})
+    return _finalise(gens)
+
+
+def gamma_pec(gens):
+    """PEC sampling overhead of an SPL channel: each generator contributes
+    |w_inv| + |1 - w_inv| = e^{2 lambda}, so gamma = exp(2 sum lambda).
+    This is the quantity the paper quotes as 1.183 / 1.162 for its two
+    n=10 noise layers."""
+    return float(np.exp(2.0 * sum(g["lambda"] for g in gens)))
 
 
 def spl_eigenvalue(obs_paulis, obs_sites, gens, n):
@@ -177,10 +309,36 @@ def spl_eigenvalue(obs_paulis, obs_sites, gens, n):
     return val
 
 
-generators = make_spl_generators(NQUBITS, rng)
-n_w1 = sum(1 for g in generators if len(g["sites"]) == 1)
-n_w2 = sum(1 for g in generators if len(g["sites"]) == 2)
-print(f"\nSPL: {len(generators)} generators ({n_w1} weight-1 + {n_w2} weight-2 ZZ)")
+if CIRCUIT == "tfim":
+    # Two independent noise models, one per unique cnot layer (paper Fig. 3
+    # caption quotes gamma_PEC = 1.183 and 1.162 for its own draw).
+    gens_even = make_spl_generators_appendixO(NQUBITS, rng)
+    gens_odd  = make_spl_generators_appendixO(NQUBITS, rng)
+    LAYERS = make_tfim_trotter_layers(NQUBITS, N_TROTTER,
+                                      TFIM_H, TFIM_J, TFIM_DT,
+                                      gens_even, gens_odd)
+    generators = gens_even          # for the depth-1 analytic cross-check
+    print(f"\nCircuit: TFIM Trotter, {N_TROTTER} step(s) "
+          f"-> {len(LAYERS)} noise-bearing sub-layers")
+    print(f"  RX angle 2h.dt = {2*TFIM_H*TFIM_DT:+.4f}, "
+          f"RZ angle -2J.dt = {-2*TFIM_J*TFIM_DT:+.4f}")
+    for _lbl, _g in (("even-link", gens_even), ("odd-link", gens_odd)):
+        _n1 = sum(1 for g in _g if len(g["sites"]) == 1)
+        _n2 = len(_g) - _n1
+        print(f"  SPL {_lbl} noise: {len(_g)} generators "
+              f"({_n1} weight-1 + {_n2} weight-2), "
+              f"gamma_PEC = {gamma_pec(_g):.4f}")
+else:
+    generators = make_spl_generators(NQUBITS, rng)
+    LAYERS = make_ry_cz_layers(NQUBITS, RY_CZ_DEPTH, generators, seed=SEED)
+    n_w1 = sum(1 for g in generators if len(g["sites"]) == 1)
+    n_w2 = len(generators) - n_w1
+    print(f"\nCircuit: RY+CZ, {RY_CZ_DEPTH} layer(s)")
+    print(f"  SPL: {len(generators)} generators "
+          f"({n_w1} weight-1 + {n_w2} weight-2 ZZ), "
+          f"gamma_PEC = {gamma_pec(generators):.4f}")
+
+DEPTH = len(LAYERS)
 
 
 # ---------------------------------------------------------------------------
@@ -316,27 +474,40 @@ def ry_matrix(theta):
 CZ_MATRIX = np.diag([1.0, 1.0, 1.0, -1.0]).astype(complex)
 
 
-def apply_unitary_layer_forward(vec_state, n, angles, max_bond, cutoff=1e-12):
-    """V_l(.) = U_l (.) U_l^+ as a layer of super-ops:
-       (RY layer per qubit, then CZ chain in increasing-q order)."""
-    for q, a in enumerate(angles):
-        vec_state.gate_(gate_super_1q(ry_matrix(a)), where=(q,), contract=True)
-    G_CZ = gate_super_2q(CZ_MATRIX)
-    for q in range(n - 1):
-        vec_state.gate_(G_CZ, where=(q, q + 1), contract="split",
-                        max_bond=max_bond, cutoff=cutoff)
+# A circuit is a list of layers.  Each layer is
+#     {"ops": [...], "gens": [...], "name": str}
+# where `ops` is the layer's unitary as an ordered list of gate operations
+#     ("1q", q, U)          single-qubit U on qubit q
+#     ("2q", q0, q1, U2)    two-qubit U2 on the adjacent pair (q0, q1)
+# and `gens` is the SPL generator list for the noise channel that follows it.
+# Carrying `gens` per layer is what lets different layers have different noise
+# -- the paper's Fig. 3 uses two distinct noise models, one per unique cnot
+# layer.
+
+def apply_ops_forward(vec_state, ops, max_bond, cutoff=1e-12):
+    """V_l(.) = U_l (.) U_l^+ , applying `ops` in order."""
+    for op in ops:
+        if op[0] == "1q":
+            _, q, U = op
+            vec_state.gate_(gate_super_1q(U), where=(q,), contract=True)
+        else:
+            _, q0, q1, U2 = op
+            vec_state.gate_(gate_super_2q(U2), where=(q0, q1),
+                            contract="split", max_bond=max_bond, cutoff=cutoff)
     return vec_state
 
 
-def apply_unitary_layer_inverse(vec_state, n, angles, max_bond, cutoff=1e-12):
-    """V_l^{-1}(.) = U_l^+ (.) U_l: undo a forward layer.
-       (CZ chain in decreasing-q order, then RY(-theta) per qubit.)"""
-    G_CZ = gate_super_2q(CZ_MATRIX)        # CZ is self-inverse
-    for q in range(n - 2, -1, -1):
-        vec_state.gate_(G_CZ, where=(q, q + 1), contract="split",
-                        max_bond=max_bond, cutoff=cutoff)
-    for q, a in enumerate(angles):
-        vec_state.gate_(gate_super_1q(ry_matrix(-a)), where=(q,), contract=True)
+def apply_ops_inverse(vec_state, ops, max_bond, cutoff=1e-12):
+    """V_l^{-1}(.) = U_l^+ (.) U_l : `ops` reversed, each gate daggered."""
+    for op in reversed(ops):
+        if op[0] == "1q":
+            _, q, U = op
+            vec_state.gate_(gate_super_1q(U.conj().T), where=(q,),
+                            contract=True)
+        else:
+            _, q0, q1, U2 = op
+            vec_state.gate_(gate_super_2q(U2.conj().T), where=(q0, q1),
+                            contract="split", max_bond=max_bond, cutoff=cutoff)
     return vec_state
 
 
@@ -349,28 +520,20 @@ def apply_noise_sweep(vec_state, gens, n, max_bond, cutoff=1e-12, inverse=False)
     return vec_state
 
 
-def apply_layer(vec_state, n, angles, gens, max_bond, cutoff=1e-12):
-    """One forward layer:  V_l, then Lambda_l."""
-    apply_unitary_layer_forward(vec_state, n, angles, max_bond, cutoff)
-    return apply_noise_sweep(vec_state, gens, n, max_bond, cutoff, inverse=False)
-
-
-def run_per_layer_pipeline(n, depth, gens, max_bond, seed=SEED):
-    """Build the noisy vec-MPS by interleaving circuit layers with SPL noise.
-    Also returns the per-layer angles list (needed for the mitigation map)."""
+def run_pipeline(layers, n, max_bond, noiseless=False, cutoff=1e-12):
+    """Forward evolution of vec(rho) from |0..0>, layer by layer.
+    `noiseless=True` skips every noise sweep, giving the ideal state."""
     vec_state = vec_zero_state_mps(n)
-    rng_c = np.random.default_rng(seed)
-    angles_per_layer = []
-    for _ in range(depth):
-        angles = rng_c.uniform(0, 2 * np.pi, n)
-        angles_per_layer.append(angles)
-        vec_state = apply_layer(vec_state, n, angles, gens, max_bond)
-    return vec_state, angles_per_layer
+    for L in layers:
+        apply_ops_forward(vec_state, L["ops"], max_bond, cutoff)
+        if not noiseless:
+            vec_state = apply_noise_sweep(vec_state, L["gens"], n,
+                                          max_bond, cutoff, inverse=False)
+    return vec_state
 
 
-def mitigate_state(vec_noisy, n, depth, angles_per_layer, gens,
-                   max_bond, cutoff=1e-12):
-    """Apply the TEM map M = N^{-1} to vec_noisy, returning vec_ideal_estimate.
+def mitigate_state(vec_noisy, layers, n, max_bond, cutoff=1e-12):
+    """Apply the TEM map M to vec_noisy, returning the mitigated vec(rho).
 
     M is built iteratively from the recursion
         M_l = V_l . M_{l-1} . V_l^{-1} . Lambda_l^{-1},   M_1 = Lambda_1^{-1}.
@@ -380,20 +543,21 @@ def mitigate_state(vec_noisy, n, depth, angles_per_layer, gens,
         Phase 2 (l = 2 .. L):  V_l
     Per-layer compression keeps the bond bounded by max_bond.
     """
+    depth = len(layers)
     state = vec_noisy.copy()
 
     # Phase 1
     for l in range(depth - 1, 0, -1):
-        state = apply_noise_sweep(state, gens, n, max_bond, cutoff, inverse=True)
-        state = apply_unitary_layer_inverse(state, n, angles_per_layer[l],
-                                            max_bond, cutoff)
+        state = apply_noise_sweep(state, layers[l]["gens"], n,
+                                  max_bond, cutoff, inverse=True)
+        state = apply_ops_inverse(state, layers[l]["ops"], max_bond, cutoff)
     # M_1 = Lambda_1^{-1}
-    state = apply_noise_sweep(state, gens, n, max_bond, cutoff, inverse=True)
+    state = apply_noise_sweep(state, layers[0]["gens"], n,
+                              max_bond, cutoff, inverse=True)
 
     # Phase 2
     for l in range(1, depth):
-        state = apply_unitary_layer_forward(state, n, angles_per_layer[l],
-                                            max_bond, cutoff)
+        state = apply_ops_forward(state, layers[l]["ops"], max_bond, cutoff)
     return state
 
 
@@ -439,8 +603,7 @@ def vec_observable_mps(pauli_terms, n):
     return qtn.MatrixProductState(arrays, shape="lrp")
 
 
-def apply_M_dagger(vec_obs, n, depth, angles_per_layer, gens,
-                   max_bond, cutoff=1e-12):
+def apply_M_dagger(vec_obs, layers, n, max_bond, cutoff=1e-12):
     """Apply M^dagger (Heisenberg adjoint of the TEM map) to vec(A) -> vec(B).
 
     From M_l = V_l . M_{l-1} . V_l^{-1} . Lambda_l^{-1}  with Lambda^dag = Lambda
@@ -451,34 +614,32 @@ def apply_M_dagger(vec_obs, n, depth, angles_per_layer, gens,
         Then:    Lambda_1^{-1}
         Phase 2: V_2, Lambda_2^{-1}, V_3, Lambda_3^{-1}, ..., V_L, Lambda_L^{-1}.
     """
+    depth = len(layers)
     state = vec_obs.copy()
 
     # Phase 1: peel all unitaries V_L^{-1} ... V_2^{-1}
     for l in range(depth - 1, 0, -1):
-        state = apply_unitary_layer_inverse(state, n, angles_per_layer[l],
-                                            max_bond, cutoff)
+        state = apply_ops_inverse(state, layers[l]["ops"], max_bond, cutoff)
     # Lambda_1^{-1}
-    state = apply_noise_sweep(state, gens, n, max_bond, cutoff, inverse=True)
+    state = apply_noise_sweep(state, layers[0]["gens"], n,
+                              max_bond, cutoff, inverse=True)
 
     # Phase 2: alternate V_l forward, Lambda_l^{-1} for l = 2..L
     for l in range(1, depth):
-        state = apply_unitary_layer_forward(state, n, angles_per_layer[l],
-                                            max_bond, cutoff)
-        state = apply_noise_sweep(state, gens, n, max_bond, cutoff, inverse=True)
+        state = apply_ops_forward(state, layers[l]["ops"], max_bond, cutoff)
+        state = apply_noise_sweep(state, layers[l]["gens"], n,
+                                  max_bond, cutoff, inverse=True)
     return state
 
 
 print("\nBuilding ideal and noisy vec-MPS via per-layer pipeline ...")
-vec_ideal,    angles_ideal_unused = run_per_layer_pipeline(
-    NQUBITS, DEPTH, [],         COMPRESS_BOND, seed=SEED)
-vec_noisy,    angles_per_layer    = run_per_layer_pipeline(
-    NQUBITS, DEPTH, generators, COMPRESS_BOND, seed=SEED)
+vec_ideal = run_pipeline(LAYERS, NQUBITS, COMPRESS_BOND, noiseless=True)
+vec_noisy = run_pipeline(LAYERS, NQUBITS, COMPRESS_BOND, noiseless=False)
 print(f"  ideal  vec MPS max bond = {vec_ideal.max_bond()}")
 print(f"  noisy  vec MPS max bond = {vec_noisy.max_bond()}")
 
 print("Applying TEM mitigation map M = N^{-1} ...")
-vec_mitig = mitigate_state(vec_noisy, NQUBITS, DEPTH,
-                           angles_per_layer, generators, COMPRESS_BOND)
+vec_mitig = mitigate_state(vec_noisy, LAYERS, NQUBITS, COMPRESS_BOND)
 print(f"  mitig  vec MPS max bond = {vec_mitig.max_bond()}")
 
 print("Building vec(A) and vec(B = M^dag(A)) for observable-side TEM ...")
@@ -487,8 +648,7 @@ vec_A = vec_observable_mps(OBS_PAULI_TERMS, NQUBITS)
 print(f"  vec(A) max bond = {vec_A.max_bond()}")
 
 # Method 1 (Form B, direct): apply M^dag's factors to vec(A) on the fly.
-vec_B_direct = apply_M_dagger(vec_A, NQUBITS, DEPTH, angles_per_layer,
-                              generators, COMPRESS_BOND)
+vec_B_direct = apply_M_dagger(vec_A, LAYERS, NQUBITS, COMPRESS_BOND)
 print(f"  Method 1 (direct):    vec(B) max bond = {vec_B_direct.max_bond()}")
 
 
@@ -558,26 +718,19 @@ def two_qubit_super_mpo(U2, q, n):
     return qtn.MatrixProductOperator(arrays, shape="lrud")
 
 
-def build_unitary_layer_mpo(n, angles, max_bond, cutoff=1e-12):
-    """V_l = (CZ chain ascending) ∘ (RY layer) as one MPO."""
+def build_ops_mpo(ops, n, max_bond, cutoff=1e-12, inverse=False):
+    """A layer's unitary V_l (or V_l^{-1}) as a single phys-4 MPO."""
     M = identity_mpo_phys4(n)
-    for q, a in enumerate(angles):
-        M = single_qubit_super_mpo(ry_matrix(a), q, n).apply(M)
-        M.compress(max_bond=max_bond, cutoff=cutoff)
-    for q in range(n - 1):
-        M = two_qubit_super_mpo(CZ_MATRIX, q, n).apply(M)
-        M.compress(max_bond=max_bond, cutoff=cutoff)
-    return M
-
-
-def build_inverse_unitary_layer_mpo(n, angles, max_bond, cutoff=1e-12):
-    """V_l^{-1} = (RY(-θ) layer) ∘ (CZ chain descending) as one MPO."""
-    M = identity_mpo_phys4(n)
-    for q in range(n - 2, -1, -1):
-        M = two_qubit_super_mpo(CZ_MATRIX, q, n).apply(M)
-        M.compress(max_bond=max_bond, cutoff=cutoff)
-    for q, a in enumerate(angles):
-        M = single_qubit_super_mpo(ry_matrix(-a), q, n).apply(M)
+    seq = list(reversed(ops)) if inverse else list(ops)
+    for op in seq:
+        if op[0] == "1q":
+            _, q, U = op
+            Uq = U.conj().T if inverse else U
+            M = single_qubit_super_mpo(Uq, q, n).apply(M)
+        else:
+            _, q0, q1, U2 = op
+            Uq = U2.conj().T if inverse else U2
+            M = two_qubit_super_mpo(Uq, q0, n).apply(M)
         M.compress(max_bond=max_bond, cutoff=cutoff)
     return M
 
@@ -591,23 +744,24 @@ def build_full_noise_inverse_mpo(gens, n, max_bond, cutoff=1e-12):
     return M
 
 
-def build_M_dag_mpo(n, depth, angles_per_layer, gens, max_bond, cutoff=1e-12):
+def build_M_dag_mpo(layers, n, max_bond, cutoff=1e-12):
     """Middle-out construction of M^dag as a single MPO.
 
        Recursion (adjoint form of paper Eq. 1):
            M_l^dag = Lambda_l^{-1} . V_l . M_{l-1}^dag . V_l^{-1},
            M_1^dag = Lambda_1^{-1}.
-       In quimb, A.apply(B) computes the operator product A · B such that
-       (A · B)(ψ) = A(B(ψ)); we wrap M_{l-1}^dag with V on the left and
+       In quimb, A.apply(B) computes the operator product A . B such that
+       (A . B)(psi) = A(B(psi)); we wrap M_{l-1}^dag with V on the left and
        V^{-1} on the right via two successive .apply() calls, then compose
        Lambda_l^{-1} on the left."""
-    M = build_full_noise_inverse_mpo(gens, n, max_bond, cutoff)   # M_1^dag
+    depth = len(layers)
+    M = build_full_noise_inverse_mpo(layers[0]["gens"], n, max_bond, cutoff)
     for l in range(1, depth):
-        Lambda_inv = build_full_noise_inverse_mpo(gens, n, max_bond, cutoff)
-        V = build_unitary_layer_mpo(n, angles_per_layer[l],
-                                    max_bond, cutoff)
-        V_inv = build_inverse_unitary_layer_mpo(n, angles_per_layer[l],
-                                                max_bond, cutoff)
+        Lambda_inv = build_full_noise_inverse_mpo(layers[l]["gens"], n,
+                                                  max_bond, cutoff)
+        V     = build_ops_mpo(layers[l]["ops"], n, max_bond, cutoff)
+        V_inv = build_ops_mpo(layers[l]["ops"], n, max_bond, cutoff,
+                              inverse=True)
         M = M.apply(V_inv)
         M.compress(max_bond=max_bond, cutoff=cutoff)
         M = V.apply(M)
@@ -618,8 +772,7 @@ def build_M_dag_mpo(n, depth, angles_per_layer, gens, max_bond, cutoff=1e-12):
 
 
 # Method 2 (Form B, MPO): build M^dag as a standalone MPO, then apply to vec(A).
-M_dag_mpo = build_M_dag_mpo(NQUBITS, DEPTH, angles_per_layer, generators,
-                            COMPRESS_BOND)
+M_dag_mpo = build_M_dag_mpo(LAYERS, NQUBITS, COMPRESS_BOND)
 vec_B_mpo = M_dag_mpo.apply(vec_A)
 vec_B_mpo.compress(max_bond=COMPRESS_BOND)
 print(f"  Method 2 (MPO build): M_dag MPO bond = {M_dag_mpo.max_bond()}, "
@@ -697,9 +850,18 @@ def expect_A(vec_rho):
     return expect_B_rho_tn(vec_A, vec_rho, NQUBITS).real
 
 
-print(f"\nTr[rho] (ideal): {trace_of(vec_ideal):.6f}")
-print(f"Tr[rho] (noisy): {trace_of(vec_noisy):.6f}")
-print(f"Tr[rho] (mitig): {trace_of(vec_mitig):.6f}")
+_traces = {"ideal": trace_of(vec_ideal),
+           "noisy": trace_of(vec_noisy),
+           "mitig": trace_of(vec_mitig)}
+print()
+for _k, _v in _traces.items():
+    print(f"Tr[rho] ({_k}): {_v:.6f}")
+_worst = max(abs(_v - 1.0) for _v in _traces.values())
+if _worst > 1e-3:
+    print(f"  ** WARNING: Tr[rho] is off by {_worst:.2e}.  COMPRESS_BOND"
+          f" = {COMPRESS_BOND} is too small for this circuit and depth;"
+          f"\n     every number below is truncation error, not physics."
+          f"  Raise COMPRESS_BOND.")
 
 # Per-term ideal expectations and SPL PTM eigenvalues; cached for the
 # DEPTH=1 sanity check and the 1/ev shadow estimator below.
