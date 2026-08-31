@@ -1,0 +1,319 @@
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath, amssymb, amsthm}
+\usepackage{physics}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{hyperref}
+\usepackage{enumitem}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    urlcolor=blue!60!black,
+    citecolor=blue!60!black,
+}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    framesep=4pt,
+    rulecolor=\color{black!30},
+    backgroundcolor=\color{black!3},
+    keywordstyle=\color{blue!60!black}\bfseries,
+    commentstyle=\color{green!40!black}\itshape,
+    stringstyle=\color{red!60!black},
+    showstringspaces=false,
+    language=Python,
+    xleftmargin=0.5em,
+    xrightmargin=0.5em,
+}
+
+\newcommand{\vecop}{\operatorname{vec}}
+\renewcommand{\Tr}{\operatorname{Tr}}
+\newcommand{\Isup}{I_{\mathrm{sup}}}
+\newcommand{\Psup}{P_{\mathrm{sup}}}
+
+\title{Sparse Pauli--Lindblad noise as a tensor-network MPO layer:\\
+       implementation walkthrough}
+\author{TEM library --- \texttt{test\_tem\_mpo\_SPL\_TN.py}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section*{Scope}
+
+This note walks through the noise implementation of the fully tensor-network
+SPL TEM pipeline in \texttt{test\_tem\_mpo\_SPL\_TN.py}, from the generator
+definitions down to the per-site MPO construction and the channel application
+on a $\vecop(\rho)$ MPS. The companion dense reference is
+\texttt{test\_tem\_mpo\_SPL.py}; the more general (dense) PTM-based noise
+machinery lives in \texttt{tem\_library\_2/tem/noise.py} and
+\texttt{tem\_library\_2/tem/mpo.py}.
+
+\section{The math in one paragraph}
+
+Sparse Pauli--Lindblad (SPL) noise is a sum of mutually commuting Lindblad
+generators
+\[
+  \mathcal{L} \;=\; \sum_k \lambda_k \bigl( P_k \cdot P_k - \cdot \bigr),
+\]
+with $P_k$ Pauli strings on a small support. Because the generators commute as
+super-operators, the channel factorizes:
+\[
+  \Lambda \;=\; e^{\mathcal{L}} \;=\; \prod_k \Lambda_k,
+  \qquad
+  \Lambda_k(\rho) \;=\; w_k\, \rho + (1-w_k)\, P_k\, \rho\, P_k,
+  \qquad
+  w_k \;=\; \tfrac{1}{2}\bigl(1 + e^{-2\lambda_k}\bigr).
+\]
+In the Heisenberg picture each $\Lambda_k$ is diagonal in the Pauli basis: a
+Pauli $A$ that anticommutes with $P_k$ is multiplied by $e^{-2\lambda_k}$,
+otherwise unchanged. TEM inverts this by sending $\lambda_k \to -\lambda_k$ per
+generator (a non-CP quasi-probability map). Operationally, that just means
+dividing observable estimates by
+\[
+  \mathrm{eig}(\Lambda, A) \;=\; \prod_{k:\,\{A,P_k\}=0} e^{-2\lambda_k}.
+\]
+
+\section{Generator definitions}
+
+The function \texttt{make\_spl\_generators} constructs the Lindblad list:
+\begin{lstlisting}
+def make_spl_generators(n, rng_):
+    gens = []
+    for q in range(n):
+        for P in ("X", "Y", "Z"):
+            r = SINGLE_RATES[P] * rng_.uniform(0.7, 1.3)
+            gens.append({"sites": (q,), "paulis": (P,), "lambda": float(r)})
+    for q in range(n - 1):
+        r = DOUBLE_RATE * rng_.uniform(0.7, 1.3)
+        gens.append({"sites": (q, q + 1), "paulis": ("Z", "Z"),
+                     "lambda": float(r)})
+    for g in gens:
+        g["w"]   = 0.5 * (1 + np.exp(-2 * g["lambda"]))
+        g["eig"] = np.exp(-2 * g["lambda"])
+\end{lstlisting}
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Weight-1 generators} $\{X_q, Y_q, Z_q\}$ on every qubit
+        ($3n$ in total) with base rates $0.015,\, 0.015,\, 0.020$.
+  \item \textbf{Weight-2 generators} $Z_q Z_{q+1}$ on every nearest-neighbor
+        edge ($n-1$ of them) with base rate $0.025$.
+  \item Each rate is jittered by $\pm 30\%$ at construction.
+  \item Two derived quantities are stored on every generator: $w_k$ (the
+        mixture weight in the 2-Kraus form) and the PTM eigenvalue
+        $e^{-2\lambda_k}$, used both for the cross-check and for the TEM
+        mitigation factors.
+\end{itemize}
+For $n = 10$ this gives $30$ weight-1 plus $9$ weight-2, i.e.\ $39$
+generators in total.
+
+\section{Lifting the state to vec-space}
+
+The state is lifted to Liouville space \emph{as an MPS} with physical
+dimension~$4$:
+\begin{lstlisting}
+def vec_mps_from_psi(psi):
+    new_arrays = []
+    for A in psi.arrays:
+        Ac = A.conj()
+        if A.ndim == 2:
+            v, p = A.shape
+            T = np.einsum("vp,VP->vVpP", A, Ac).reshape(v*v, p*p)
+        else:
+            l, r, p = A.shape
+            T = np.einsum("lrp,LRP->lLrRpP", A, Ac).reshape(l*l, r*r, p*p)
+        new_arrays.append(T)
+    return qtn.MatrixProductState(new_arrays, shape="lrp")
+\end{lstlisting}
+
+Per-site outer product of the MPS tensor with its conjugate yields
+$\vecop(\ket\psi\!\bra\psi)$ as an MPS with
+\begin{itemize}[leftmargin=1.5em]
+  \item physical leg $4$ per site (entries of a $2\times 2$ single-qubit
+        density matrix, row-major: $(2a+b)$);
+  \item bond $\le D^2$, where $D$ is the bond dimension of $\ket\psi$.
+\end{itemize}
+This is the key trick: instead of materializing a $4^n$-dimensional density
+matrix, the channel acts on a phys-$4$ MPS.
+
+\section{The per-site superoperator}
+
+\begin{lstlisting}
+def pauli_super(P):
+    return np.kron(P.conj(), P).astype(complex)   # 4 x 4
+\end{lstlisting}
+
+In the row-major flattening convention, $P\rho P$ becomes
+$(P^* \otimes P)\,\vecop(\rho)$. This $4 \times 4$ super-operator is the local
+building block of every $\Lambda_k$.
+
+\section{Each $\Lambda_k$ as an exact bond-$\le 2$ MPO}
+
+The 2-Kraus mixture
+\[
+  \Lambda_k \;=\; w\, I + (1-w)\,(P^*\!\otimes P)
+\]
+admits a tiny exact MPO in vec-space.
+
+\paragraph{Weight-1 (single site $s$).}
+Bond $1$ \emph{everywhere}. On the support qubit the tensor is the $4 \times 4$
+super-operator
+\(
+  w\,\Isup + (1-w)\,\Psup;
+\)
+off-support sites carry the identity super-operator $\Isup$ (bond~$1$).
+
+\paragraph{Weight-2 (sites $s_{\min}, s_{\max}$).}
+Bond $1$ outside the support, bond $\mathbf{2}$ across $[s_{\min}, s_{\max}]$.
+The trick is the rank-2 split
+\[
+  \Lambda_k
+   \;=\; w\,(I\!\otimes\! I) \;+\; (1-w)\,(P_a^*\!\otimes P_a)\otimes(P_b^*\!\otimes P_b)
+   \;=\; \sum_{\alpha\in\{0,1\}} A_\alpha \otimes B_\alpha,
+\]
+with
+$A_0 = \sqrt{w}\,\Isup$, $A_1 = \sqrt{1-w}\,P_{a,\mathrm{sup}}$, and the same
+for $B$. That is exactly what gets written into the boundary tensors:
+\begin{lstlisting}
+arr[0, 0] = np.sqrt(w)     * I_super     # bond label "stay"
+arr[0, 1] = np.sqrt(1 - w) * P_local     # bond label "flip"
+\end{lstlisting}
+Between $s_{\min}$ and $s_{\max}$ (relevant only for higher-weight generators,
+included for completeness in the implementation), the middle tensors are
+diagonal pass-throughs $\mathrm{diag}(\Isup, P_{\mathrm{local,sup}})$. For the
+nearest-neighbor weight-2 ZZ generators used here this branch is never hit.
+
+The output of \texttt{build\_generator\_mpo} is a
+\texttt{qtn.MatrixProductOperator} with shape convention \texttt{"lrud"}
+(left, right, up, down).
+
+\section{Applying the channel}
+
+\begin{lstlisting}
+vec_noisy = vec_psi.copy()
+for gen in generators:
+    mpo = build_generator_mpo(gen, NQUBITS)
+    vec_noisy = mpo.apply(vec_noisy)
+    vec_noisy.compress(max_bond=COMPRESS_BOND, cutoff=1e-12)
+\end{lstlisting}
+
+Three properties make this efficient:
+\begin{enumerate}[leftmargin=1.5em]
+  \item Each individual MPO has bond $\le 2$, so a single application
+        multiplies the vec-MPS bond by at most $2$.
+  \item After every application the vec-MPS is SVD-compressed back to
+        \texttt{COMPRESS\_BOND}~$=16$.
+  \item The Pauli--Lindblad generators commute, so the order of application
+        does not matter mathematically; only the truncation error depends on
+        order. The per-step \texttt{bond\_history} confirms that the bond
+        saturates rather than blowing up.
+\end{enumerate}
+
+\section{Observable extraction}
+
+The 2-qubit reduced density matrix $\rho_{01}$ is computed as a
+tensor-network contraction. The Liouville identity vector
+$\vecop(I) = (1,0,0,1)$ is glued onto the physical leg of every site
+$i \ge 2$ (this is the partial trace in vec-space), the network is
+contracted, and the result is reshaped from
+$(\alpha_0, \alpha_1)$ Liouville indices to
+$((a_0, a_1),(b_0, b_1))$ density-matrix indices via
+\texttt{transpose(0, 2, 1, 3)}:
+\begin{lstlisting}
+def trace_to_first_two(vec_mps, n):
+    tn = vec_mps.copy()
+    vec_I = np.array([1.0, 0.0, 0.0, 1.0], dtype=complex)
+    for site in range(2, n):
+        ind = vec_mps.site_ind(site)
+        tn |= qtn.Tensor(vec_I, inds=[ind])
+    out_inds = (vec_mps.site_ind(0), vec_mps.site_ind(1))
+    res = (tn ^ all).transpose(*out_inds)
+    return res.data.reshape(2, 2, 2, 2).transpose(0, 2, 1, 3).reshape(4, 4)
+\end{lstlisting}
+The PTM cross-check at the end of the script verifies
+\[
+  \langle H \rangle^{\text{noisy}}_{\text{predicted}}
+   \;=\; \mathrm{eig}(\Lambda, XX)\,\langle XX \rangle_{\text{ideal}}
+       + \mathrm{eig}(\Lambda, ZZ)\,\langle ZZ \rangle_{\text{ideal}}
+\]
+matches the noisy expectation read off from the contracted TN --- the
+assertion that the MPO layer really did implement the SPL channel.
+
+\section{Relation to the library}
+
+The library files \texttt{tem\_library\_2/tem/noise.py} and
+\texttt{tem\_library\_2/tem/mpo.py} are the \emph{dense} general-purpose path:
+\begin{itemize}[leftmargin=1.5em]
+  \item \texttt{NoiseLayer.get\_full\_ptm()} builds a $4^n \times 4^n$ PTM by
+        Kronecker-product over single-qubit PTMs, with \texttt{embed\_ptm\_2q}
+        for two-qubit corrections.
+  \item \texttt{NoiseModel.sparse\_pauli\_lindblad} is a \emph{different} SPL
+        flavor: it builds an independent single-qubit Pauli channel per qubit
+        with Dirichlet-sampled rates --- no nearest-neighbor $ZZ$ generators,
+        no MPO structure.
+  \item \texttt{MPO.compress} takes a full $4^n \times 4^n$ matrix and
+        SVD-decomposes it into MPO tensors with $\chi_{\max}$ truncation, i.e.\
+        it goes dense $\to$ MPO --- the opposite direction of what
+        \texttt{test\_tem\_mpo\_SPL\_TN.py} does.
+\end{itemize}
+
+So \texttt{test\_tem\_mpo\_SPL\_TN.py} is a purpose-built, fully-TN SPL
+pipeline that does not use the library's noise/MPO classes at all --- it
+bypasses them precisely because it never wants to touch a $4^n$-dimensional
+object. Each $\Lambda_k$ is constructed analytically (not via SVD of a dense
+PTM) with bond $2$, and $\rho$ stays as a phys-$4$ MPS the whole way. The cost
+per generator is
+\[
+  \mathcal{O}\bigl(n \cdot (D^2 \cdot \chi_{\mathrm{MPO}} \cdot 4)^2\bigr),
+\]
+where $D$ is the $\ket\psi$ bond and $\chi_{\mathrm{MPO}} \le 2$.
+
+\section{The TEM mitigation closes the loop}
+
+The PTM eigenvalue
+\[
+  \mathrm{eig}(\Lambda, A) \;=\; \prod_{k:\,\{A, P_k\}=0} e^{-2\lambda_k}
+\]
+is computed analytically from the generator list, never materialized as a
+matrix:
+\begin{lstlisting}
+def spl_eigenvalue(obs_paulis, obs_sites, gens, n):
+    A = ["I"] * n
+    for s, p in zip(obs_sites, obs_paulis):
+        A[s] = p
+    val = 1.0
+    for g in gens:
+        anti = 0
+        for s, p in zip(g["sites"], g["paulis"]):
+            a = A[s]
+            if a == "I" or p == "I":
+                continue
+            if a != p:
+                anti += 1
+        if anti % 2 == 1:
+            val *= g["eig"]
+    return val
+\end{lstlisting}
+The shadow estimator then divides each Pauli term of the observable by its
+eigenvalue, undoing the channel in expectation. $XX$ gets a different factor
+than $ZZ$ because the edge generator $Z_1 Z_2$ anticommutes with $XX$
+(qubit~$1$ disagrees) but commutes with $ZZ$. That asymmetry is what the demo
+is built to exercise.
+
+\section{Summary}
+
+The noise implementation can be summarized as
+\begin{center}
+\textit{define generators analytically $\to$ build each as a tiny exact MPO in
+vec-space $\to$ apply as a layer with bond compression}.
+\end{center}
+The library noise/MPO modules implement the same physics through dense PTMs
+and SVD compression, which is correct but does not scale; the TN-only test
+script avoids that by exploiting the local structure of SPL.
+
+\end{document}

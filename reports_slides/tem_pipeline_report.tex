@@ -1,0 +1,124 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath, amssymb, amsthm}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{geometry}
+\usepackage{tikz}
+\usetikzlibrary{shapes,arrows,positioning,calc}
+
+\geometry{margin=1in}
+
+\title{\textbf{Tensor Network Error Mitigation (TEM) \\ Pipeline Report}}
+\author{TEM Analysis Framework}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\section{Introduction}
+This document summarizes the implementation of the Tensor Network Error Mitigation (TEM) pipeline for Sparse Pauli-Lindblad (SPL) noise as implemented in \texttt{test\_tem\_mpo\_SPL\_TN.py}. The framework utilizes Liouville space (vectorized density matrices) to simulate deep noisy circuits and reconstruct ideal expectation values.
+
+\section{The Forward Pipeline (Noisy Simulation)}
+The simulation evolves the vectorized density matrix $|\rho\rangle\rangle$ through interleaved layers of unitary gates and noise.
+
+\subsection{Mathematical Flow}
+A circuit of depth $L$ produces the noisy state:
+\begin{equation}
+    |\rho_{noisy}\rangle\rangle = \Lambda_L \circ \mathcal{V}_L \circ \dots \circ \Lambda_1 \circ \mathcal{V}_1 |0\rangle\rangle\langle\langle 0|
+\end{equation}
+where $\mathcal{V}_l$ is the unitary superoperator layer and $\Lambda_l$ is the global noise channel.
+
+\subsection{Tensor Network Diagram}
+The state is maintained as a Matrix Product State (MPS) with physical dimension 4.
+\begin{center}
+\begin{tikzpicture}[node distance=1cm, every node/.style={draw, thick, minimum size=0.8cm}]
+    % Sites
+    \node[circle] (q0) {$\rho_0$};
+    \node[circle, right=of q0] (q1) {$\rho_1$};
+    \node[circle, right=of q1] (q2) {$\rho_2$};
+    \node[draw=none, right=of q2] (dots) {$\dots$};
+    \node[circle, right=of dots] (qn) {$\rho_n$};
+
+    % Horizontal Bonds
+    \draw[thick] (q0) -- (q1) node[midway, above, draw=none] {\tiny $\chi$};
+    \draw[thick] (q1) -- (q2);
+    \draw[thick] (q2) -- (dots);
+    \draw[thick] (dots) -- (qn);
+
+    % Physical Legs (Forward)
+    \draw[thick] (q0) -- +(0,-0.8) node[below, draw=none] {\tiny $4$};
+    \draw[thick] (q1) -- +(0,-0.8) node[below, draw=none] {\tiny $4$};
+    \draw[thick] (q2) -- +(0,-0.8) node[below, draw=none] {\tiny $4$};
+    \draw[thick] (qn) -- +(0,-0.8) node[below, draw=none] {\tiny $4$};
+    
+    % Layer label
+    \node[draw=none, above=0.5cm of q1] {\textbf{Vectorized MPS ($\rho$)}};
+\end{tikzpicture}
+\end{center}
+
+\section{The Mitigation Pipeline (TEM Map)}
+TEM reconstructs the ideal expectation value by applying the inverse noise map $\mathcal{M} = \mathcal{N}^{-1}$.
+
+\subsection{Map Recursion}
+The mitigation map $\mathcal{M}_L$ is defined recursively to "undo" the noise layer-by-layer:
+\begin{equation}
+    \mathcal{M}_l = \mathcal{V}_l \cdot \mathcal{M}_{l-1} \cdot \mathcal{V}_l^{-1} \cdot \Lambda_l^{-1}
+\end{equation}
+where $\Lambda_l^{-1}$ is the quasi-probability inverse of the noise channel, implemented as a layer of bond-2 MPOs.
+
+\section{Implementation of the Inverse Mitigation Map}
+The core logic of the mitigation is the construction of a non-CP (Complete Positivity) map that mathematically inverts the decay.
+
+\subsection{Quasi-probability Inversion}
+For each noise generator $\Lambda_k(\rho) = w_k \rho + (1-w_k) P_k \rho P_k$, we implement the inverse channel $\Lambda_k^{-1}$ by substituting the weight $w_k$ with an inverse weight:
+\begin{equation}
+    w_{inv} = \frac{1 + e^{+2\lambda_k}}{2}
+\end{equation}
+Since $e^{+2\lambda_k} > 1$, we have $w_{inv} > 1$, which makes the error probability $(1 - w_{inv})$ \textbf{negative}. This is a quasi-probability distribution.
+
+\subsection{Complex Bond Structure}
+The MPO construction for $\Lambda_k^{-1}$ requires taking the square root of weights to distribute them across the virtual bonds:
+\begin{itemize}
+    \item \textbf{Identity Branch:} $\sqrt{w_{inv}}$ (Real)
+    \item \textbf{Pauli Branch:} $\sqrt{1 - w_{inv}}$ (Pure Imaginary, as $w_{inv} > 1$)
+\end{itemize}
+The implementation uses \texttt{complex128} to handle these imaginary bond weights. When the full MPO is contracted, these imaginary factors cancel out to produce the real-valued corrected expectation value.
+
+\subsection{Two-Phase Iteration}
+To maintain correct causality in a circuit of depth $L$, the map is applied in two phases:
+\begin{enumerate}
+    \item \textbf{Phase 1 (Back-propagation):} Apply $\Lambda_l^{-1}$ followed by $\mathcal{V}_l^{-1}$ from $l=L$ down to $l=2$, then apply $\Lambda_1^{-1}$.
+    \item \textbf{Phase 2 (Forward-propagation):} Re-apply the forward unitary layers $\mathcal{V}_l$ from $l=2$ to $l=L$.
+\end{enumerate}
+This sequence effectively "peels off" the noise layers from the state while keeping the unitary rotations in sync.
+
+\subsection{Observable-Side Mitigation (Heisenberg Picture)}
+For hardware compatibility, we apply the adjoint map $\mathcal{M}^\dagger$ to the observable $A$:
+\begin{equation}
+    \langle A \rangle_{ideal} \approx \langle\langle \mathcal{M}^\dagger(A) | \rho_{noisy} \rangle\rangle
+\end{equation}
+The mitigated observable $B = \mathcal{M}^\dagger(A)$ is computed by back-propagating the Pauli string through the circuit inverse and noise inverse layers.
+
+\section{Technical Implementation}
+\begin{itemize}
+    \item \textbf{Noise MPOs:} Each generator $\Lambda_k$ is a bond-2 MPO. For weight-1 noise, the bond dimension is 1.
+    \item \textbf{Compression:} After every MPO application or gate, the MPS is compressed to maintain a maximum bond dimension (e.g., $\chi = 64$), preventing exponential growth.
+    \item \textbf{Partial Trace:} The \texttt{reduced\_rho} function uses TN contraction with the vectorized identity $\text{vec}(I) = (1,0,0,1)^T$ to obtain $2^k \times 2^k$ marginals for $k$ qubits.
+\end{itemize}
+
+\begin{center}
+\begin{tikzpicture}[node distance=0.5cm]
+    \node[draw, rectangle, minimum width=6cm, fill=blue!10] (circ) {Forward Unitary Layers $\mathcal{V}$};
+    \node[draw, rectangle, minimum width=6cm, fill=red!10, below=of circ] (noise) {Noise MPO Layers $\Lambda$};
+    \node[draw, rectangle, minimum width=6cm, fill=green!10, below=of noise] (inv) {Inverse Mitigation Map $\Lambda^{-1}$};
+    
+    \draw[->, thick] (circ) -- (noise);
+    \draw[->, thick] (noise) -- (inv);
+    \node[draw=none, left=of noise] {\textbf{Data Flow}};
+\end{tikzpicture}
+\end{center}
+
+\end{document}

@@ -1,0 +1,1104 @@
+"""Sparse Pauli-Lindblad TEM, fully tensor-network (no dense rho).
+
+rho is kept as vec(rho) MPS (phys leg = 4, bond <= D^2 where D is psi's bond).
+Each Lambda_k is a quimb MPO in vec(rho) space (phys leg = 4, bond <= 2 across
+its support, bond 1 elsewhere).  Lambda = prod_k Lambda_k is applied as a
+layer of MPOs with periodic compression to bound the bond.  Partial trace
+becomes a TN contraction with vec(I) on traced sites.  Nothing 2^n x 2^n is
+materialised; cost ~ n * (D^2 * bond_MPO * 4)^2.
+
+Cross-checked against the dense reference in test_tem_mpo_SPL.py.
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+import qibo
+from qibo import models, gates
+import quimb.tensor as qtn
+
+
+# ---------------------------------------------------------------------------
+# 0. Setup
+# ---------------------------------------------------------------------------
+qibo.set_backend(backend="qibotn", platform="quimb")
+backend = qibo.get_backend()
+backend.configure_tn_simulation(ansatz="mps", max_bond_dimension=32)
+
+NQUBITS = 10
+DEPTH = 1                   # number of (RY layer + CZ chain) layers
+N_SHOTS = 1000000
+N_TRIALS = 10
+SEED = 42
+COMPRESS_BOND = 16          # max bond for vec(rho) MPS during MPO sweeps
+
+# Which Form-B route to use to build vec(B) = M^dag(A) for the per-shot
+# estimator Tr[D_k · B]:
+#   "direct" -- apply M^dag's factors directly to vec(A) (apply_M_dagger).
+#               Cheaper, observable-dependent at build time; the bond of
+#               vec(B) is governed by the light cone of the specific obs.
+#   "mpo"    -- build M^dag as a standalone MPO once (build_M_dag_mpo),
+#               then apply it to vec(A).  Heavier per build, but the MPO is
+#               obs-agnostic and can be reused if you sweep many observables
+#               against the same circuit/noise.
+# Both routes feed the same per-shot sampler (`sample_xi`).
+VEC_B_METHOD = "mpo"
+rng = np.random.default_rng(SEED)
+
+I2 = np.eye(2, dtype=complex)
+X = np.array([[0, 1], [1, 0]], dtype=complex)
+Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+PAULI = {"I": I2, "X": X, "Y": Y, "Z": Z}
+
+
+# ---------------------------------------------------------------------------
+# 2. Observable definition
+# ---------------------------------------------------------------------------
+# A Hermitian observable H = sum_i c_i P_i is declared once here as an
+# n-independent list of (coefficient, ((qubit, "I/X/Y/Z"), ...)) tuples; any
+# qubit not mentioned in a term is implicitly I.  The helpers below derive
+# the support, the dense matrix on that support, the per-Pauli term lists
+# for the shadow estimators, and the full-length-n Pauli strings for the
+# vec(A) MPS builder -- so swapping observable means editing only this block.
+OBSERVABLE_1 = [
+    (1.0, ((0, "X"), (1, "X"))),                  # X_0 X_1
+    (1.0, ((0, "Z"), (1, "Z"))),                  # Z_0 Z_1
+]
+OBSERVABLE_LABEL_1 = r"$X_0 X_1 + Z_0 Z_1$"
+obs_name_1 = "obs1"
+
+OBSERVABLE_2 = [
+    (1.0, ((0, "Z"), (1, "Z"), (2, "Z"), (3 , "Z"), (4, "Z"), 
+            (5, "Z"), (6, "Z"), (7, "Z"), (8, "Z"), (9, "Z") )) , # Z^{\otimes 10}
+]
+OBSERVABLE_LABEL_2 = r"$Z^{\otimes 10}$"
+obs_name_2 = "obs2"
+
+
+OBSERVABLE = OBSERVABLE_2
+OBSERVABLE_LABEL = OBSERVABLE_LABEL_2
+obs_name = obs_name_2
+
+def obs_support(obs):
+    """Sorted tuple of qubit indices touched by any non-I Pauli in `obs`."""
+    sites = set()
+    for _, term in obs:
+        for q, p in term:
+            if p != "I":
+                sites.add(q)
+    return tuple(sorted(sites))
+
+
+def obs_to_pauli_strings(obs, n):
+    """Each term as (coefficient, length-n Pauli string)."""
+    out = []
+    for c, term in obs:
+        s = ["I"] * n
+        for q, p in term:
+            s[q] = p
+        out.append((c, "".join(s)))
+    return out
+
+
+def _kron_paulis_on_support(term_dict, support):
+    """For a single term (as a {qubit: pauli} dict), build its 2^|support| x
+    2^|support| matrix restricted to `support` qubits (I outside the dict)."""
+    op = np.array([[1.0 + 0j]])
+    for q in support:
+        op = np.kron(op, PAULI[term_dict.get(q, "I")])
+    return op
+
+
+def obs_dense_on_support(obs, support):
+    """Dense (2^k, 2^k) matrix H|_support = sum_i c_i (P_i restricted to
+    `support`).  Caller is responsible for ensuring obs_support(obs) is a
+    subset of `support`."""
+    k = len(support)
+    H = np.zeros((2 ** k, 2 ** k), dtype=complex)
+    for c, term in obs:
+        H = H + c * _kron_paulis_on_support(dict(term), support)
+    return H
+
+
+def obs_terms_on_support(obs, support):
+    """List of (P_i|_support 2^k x 2^k matrix, c_i).  Used by
+    shadow_decomposed as `raw_terms`."""
+    return [(_kron_paulis_on_support(dict(term), support), c)
+            for c, term in obs]
+
+
+# ---------------------------------------------------------------------------
+# 1. qibo circuit -> quimb MPS
+# ---------------------------------------------------------------------------
+def make_circuit(n, seed=SEED, depth=DEPTH):
+    rng_c = np.random.default_rng(seed)
+    c = models.Circuit(n)
+    for _ in range(depth):
+        angles = rng_c.uniform(0, 2 * np.pi, n)
+        for i, a in enumerate(angles):
+            c.add(gates.RY(i, a))
+        for i in range(n - 1):
+            c.add(gates.CZ(i, i + 1))
+    return c
+
+
+qibo_circ = make_circuit(NQUBITS)
+print(qibo_circ)
+
+circ_q = backend._qibo_circuit_to_quimb(qibo_circ, quimb_circuit_type=qtn.CircuitMPS)
+psi_ideal = circ_q.psi.copy()
+print(f"Ideal MPS bond dim: {psi_ideal.max_bond()}")
+
+
+# ---------------------------------------------------------------------------
+# 3. SPL noise model
+# ---------------------------------------------------------------------------
+SINGLE_RATES = {"X": 0.015, "Y": 0.015, "Z": 0.020}
+DOUBLE_RATE = 0.025
+
+
+def make_spl_generators(n, rng_):
+    gens = []
+    for q in range(n):
+        for P in ("X", "Y", "Z"):
+            r = SINGLE_RATES[P] * rng_.uniform(0.7, 1.3)
+            gens.append({"sites": (q,), "paulis": (P,), "lambda": float(r)})
+    for q in range(n - 1):
+        r = DOUBLE_RATE * rng_.uniform(0.7, 1.3)
+        gens.append({"sites": (q, q + 1), "paulis": ("Z", "Z"), "lambda": float(r)})
+    for g in gens:
+        g["w"] = 0.5 * (1 + np.exp(-2 * g["lambda"]))
+        g["eig"] = np.exp(-2 * g["lambda"])
+    return gens
+
+
+def spl_eigenvalue(obs_paulis, obs_sites, gens, n):
+    """PTM eigenvalue of the SPL channel on the Pauli string defined by
+    (obs_paulis, obs_sites): product of e^{-2 lambda_k} over generators k
+    that anticommute with this Pauli string."""
+    A = ["I"] * n
+    for s, p in zip(obs_sites, obs_paulis):
+        A[s] = p
+    val = 1.0
+    for g in gens:
+        anti = 0
+        for s, p in zip(g["sites"], g["paulis"]):
+            a = A[s]
+            if a == "I" or p == "I":
+                continue
+            if a != p:
+                anti += 1
+        if anti % 2 == 1:
+            val *= g["eig"]
+    return val
+
+
+generators = make_spl_generators(NQUBITS, rng)
+n_w1 = sum(1 for g in generators if len(g["sites"]) == 1)
+n_w2 = sum(1 for g in generators if len(g["sites"]) == 2)
+print(f"\nSPL: {len(generators)} generators ({n_w1} weight-1 + {n_w2} weight-2 ZZ)")
+
+
+# ---------------------------------------------------------------------------
+# 4. Build each Lambda_k as a quimb MPO in vec(rho) space
+# ---------------------------------------------------------------------------
+def pauli_super(P):
+    """Single-qubit superoperator P(.)P = P^* (x) P  acting on vec(rho)
+    with row-major flattening vec(rho)_{2a+b} = rho_{a,b}."""
+    return np.kron(P.conj(), P).astype(complex)  # 4x4
+
+
+def build_generator_mpo(gen, n, w_override=None):
+    """Lambda_k as a MatrixProductOperator with phys=4 per site:
+        weight-1: bond 1 throughout (4x4 superoperator on its qubit).
+        weight-2: bond 2 across the support, bond 1 elsewhere.
+    Edge tensors have shape (r, u, d) on first / (l, u, d) on last;
+    middle tensors are (l, r, u, d).  shape='lrud'.
+
+    If w_override is given, use it instead of gen["w"] (used by the
+    inverse-noise builder to substitute w -> (1 + e^{+2 lambda})/2).
+    """
+    sites = gen["sites"]
+    paulis = gen["paulis"]
+    w = gen["w"] if w_override is None else w_override
+    smin, smax = sites[0], sites[-1]
+    P_supers = {s: pauli_super(PAULI[p]) for s, p in zip(sites, paulis)}
+    I_super = np.eye(4, dtype=complex)
+
+    arrays = []
+    for q in range(n):
+        is_first = (q == 0)
+        is_last = (q == n - 1)
+        in_supp = (smin <= q <= smax)
+
+        if not in_supp:
+            T = I_super
+            if is_first:
+                arrays.append(T.reshape(1, 4, 4))            # (r, u, d)
+            elif is_last:
+                arrays.append(T.reshape(1, 4, 4))            # (l, u, d)
+            else:
+                arrays.append(T.reshape(1, 1, 4, 4))         # (l, r, u, d)
+        elif smin == smax:
+            T = w * I_super + (1 - w) * P_supers[smin]
+            if is_first:
+                arrays.append(T.reshape(1, 4, 4))
+            elif is_last:
+                arrays.append(T.reshape(1, 4, 4))
+            else:
+                arrays.append(T.reshape(1, 1, 4, 4))
+        else:
+            P_local = P_supers.get(q, I_super)
+            if q == smin:
+                if is_first:
+                    arr = np.zeros((2, 4, 4), dtype=complex)
+                    arr[0] = np.sqrt(complex(w)) * I_super
+                    arr[1] = np.sqrt(complex(1 - w)) * P_local
+                else:
+                    arr = np.zeros((1, 2, 4, 4), dtype=complex)
+                    arr[0, 0] = np.sqrt(complex(w)) * I_super
+                    arr[0, 1] = np.sqrt(complex(1 - w)) * P_local
+                arrays.append(arr)
+            elif q == smax:
+                if is_last:
+                    arr = np.zeros((2, 4, 4), dtype=complex)
+                    arr[0] = np.sqrt(complex(w)) * I_super
+                    arr[1] = np.sqrt(complex(1 - w)) * P_local
+                else:
+                    arr = np.zeros((2, 1, 4, 4), dtype=complex)
+                    arr[0, 0] = np.sqrt(complex(w)) * I_super
+                    arr[1, 0] = np.sqrt(complex(1 - w)) * P_local
+                arrays.append(arr)
+            else:
+                # Middle of weight >= 3 support (we don't use these here, but
+                # included for completeness): rank-2 diagonal pass-through.
+                arr = np.zeros((2, 2, 4, 4), dtype=complex)
+                arr[0, 0] = I_super
+                arr[1, 1] = P_local
+                arrays.append(arr)
+    return qtn.MatrixProductOperator(arrays, shape="lrud")
+
+
+def build_inverse_generator_mpo(gen, n):
+    """Lambda_k^{-1} in vec(rho) space: same MPO structure but with
+        w_inv = (1 + e^{+2 lambda_k}) / 2 = (1 + 1/eig(Lambda_k)) / 2 > 1
+    so the PTM eigenvalue on Paulis anticommuting with P_k becomes
+    e^{+2 lambda_k}, exactly the inverse of the forward channel.
+    Note: 1 - w_inv < 0, so the bond-2 split uses sqrt of a negative
+    real (a pure imaginary).  qtn handles this in complex128.
+    """
+    w_inv = 0.5 * (1.0 + 1.0 / gen["eig"])
+    return build_generator_mpo(gen, n, w_override=w_inv)
+
+
+# ---------------------------------------------------------------------------
+# 5. Per-layer pipeline: noise interleaved after each circuit layer
+# ---------------------------------------------------------------------------
+# The state lives in vec(rho) space from t = 0; gates become super-operators
+# (U* (x) U) on the phys-4 legs.  After every (RY + CZ chain) block we apply
+# the same SPL MPO sweep used in the single-shot pipeline.
+def vec_zero_state_mps(n):
+    """vec(|0><0|^{otimes n}) as a phys-4 product MPS (bond 1 everywhere)."""
+    s_mid  = np.array([1, 0, 0, 0], dtype=complex).reshape(1, 1, 4)
+    s_edge = np.array([1, 0, 0, 0], dtype=complex).reshape(1, 4)
+    arrays = [s_edge] + [s_mid] * (n - 2) + [s_edge]
+    return qtn.MatrixProductState(arrays, shape="lrp")
+
+
+def gate_super_1q(U):
+    """1-qubit unitary super-op in vec(rho) row-major convention.
+    vec(U rho U†)[2a'+b'] = sum_{a,b} (U⊗U*)[2a'+b', 2a+b] vec(rho)[2a+b]
+    = kron(U, U*).  Shape 4x4."""
+    return np.kron(U, U.conj()).astype(complex)
+
+
+def gate_super_2q(U2):
+    """2-qubit unitary super-op in per-site vec(rho) MPS convention.
+    The kron formula kron(U, U*) on the 4x4 U groups indices as
+    ((a0,a1),(b0,b1)) but MPS phys legs use alpha_q = 2*a_q + b_q,
+    i.e. ((a0,b0),(a1,b1)).  Build G directly via einsum.
+    Returns G[alpha0', alpha1', alpha0, alpha1], shape (4,4,4,4)."""
+    U4 = U2.reshape(2, 2, 2, 2)                       # [a0',a1',a0,a1]
+    G = np.einsum('abcd,efgh->aebfcgdh', U4, U4.conj())
+    # axes after einsum: (a0',b0',a1',b1',a0,b0,a1,b1)
+    return G.reshape(4, 4, 4, 4)                       # (alpha0',alpha1',alpha0,alpha1)
+
+
+def ry_matrix(theta):
+    c, s = np.cos(theta / 2), np.sin(theta / 2)
+    return np.array([[c, -s], [s, c]], dtype=complex)
+
+
+CZ_MATRIX = np.diag([1.0, 1.0, 1.0, -1.0]).astype(complex)
+
+
+def apply_unitary_layer_forward(vec_state, n, angles, max_bond, cutoff=1e-12):
+    """V_l(.) = U_l (.) U_l^+ as a layer of super-ops:
+       (RY layer per qubit, then CZ chain in increasing-q order)."""
+    for q, a in enumerate(angles):
+        vec_state.gate_(gate_super_1q(ry_matrix(a)), where=(q,), contract=True)
+    G_CZ = gate_super_2q(CZ_MATRIX)
+    for q in range(n - 1):
+        vec_state.gate_(G_CZ, where=(q, q + 1), contract="split",
+                        max_bond=max_bond, cutoff=cutoff)
+    return vec_state
+
+
+def apply_unitary_layer_inverse(vec_state, n, angles, max_bond, cutoff=1e-12):
+    """V_l^{-1}(.) = U_l^+ (.) U_l: undo a forward layer.
+       (CZ chain in decreasing-q order, then RY(-theta) per qubit.)"""
+    G_CZ = gate_super_2q(CZ_MATRIX)        # CZ is self-inverse
+    for q in range(n - 2, -1, -1):
+        vec_state.gate_(G_CZ, where=(q, q + 1), contract="split",
+                        max_bond=max_bond, cutoff=cutoff)
+    for q, a in enumerate(angles):
+        vec_state.gate_(gate_super_1q(ry_matrix(-a)), where=(q,), contract=True)
+    return vec_state
+
+
+def apply_noise_sweep(vec_state, gens, n, max_bond, cutoff=1e-12, inverse=False):
+    """Sweep of bond-<=2 MPOs for Lambda (or Lambda^{-1}) over all generators."""
+    builder = build_inverse_generator_mpo if inverse else build_generator_mpo
+    for g in gens:
+        vec_state = builder(g, n).apply(vec_state)
+        vec_state.compress(max_bond=max_bond, cutoff=cutoff)
+    return vec_state
+
+
+def apply_layer(vec_state, n, angles, gens, max_bond, cutoff=1e-12):
+    """One forward layer:  V_l, then Lambda_l."""
+    apply_unitary_layer_forward(vec_state, n, angles, max_bond, cutoff)
+    return apply_noise_sweep(vec_state, gens, n, max_bond, cutoff, inverse=False)
+
+
+def run_per_layer_pipeline(n, depth, gens, max_bond, seed=SEED):
+    """Build the noisy vec-MPS by interleaving circuit layers with SPL noise.
+    Also returns the per-layer angles list (needed for the mitigation map)."""
+    vec_state = vec_zero_state_mps(n)
+    rng_c = np.random.default_rng(seed)
+    angles_per_layer = []
+    for _ in range(depth):
+        angles = rng_c.uniform(0, 2 * np.pi, n)
+        angles_per_layer.append(angles)
+        vec_state = apply_layer(vec_state, n, angles, gens, max_bond)
+    return vec_state, angles_per_layer
+
+
+def mitigate_state(vec_noisy, n, depth, angles_per_layer, gens,
+                   max_bond, cutoff=1e-12):
+    """Apply the TEM map M = N^{-1} to vec_noisy, returning vec_ideal_estimate.
+
+    M is built iteratively from the recursion
+        M_l = V_l . M_{l-1} . V_l^{-1} . Lambda_l^{-1},   M_1 = Lambda_1^{-1}.
+    Acting right-to-left on vec_noisy gives the sequence:
+        Phase 1 (l = L .. 2):  Lambda_l^{-1}, then V_l^{-1}
+        Then:                  Lambda_1^{-1}
+        Phase 2 (l = 2 .. L):  V_l
+    Per-layer compression keeps the bond bounded by max_bond.
+    """
+    state = vec_noisy.copy()
+
+    # Phase 1
+    for l in range(depth - 1, 0, -1):
+        state = apply_noise_sweep(state, gens, n, max_bond, cutoff, inverse=True)
+        state = apply_unitary_layer_inverse(state, n, angles_per_layer[l],
+                                            max_bond, cutoff)
+    # M_1 = Lambda_1^{-1}
+    state = apply_noise_sweep(state, gens, n, max_bond, cutoff, inverse=True)
+
+    # Phase 2
+    for l in range(1, depth):
+        state = apply_unitary_layer_forward(state, n, angles_per_layer[l],
+                                            max_bond, cutoff)
+    return state
+
+
+# ---------------------------------------------------------------------------
+# 5b. Observable-side TEM: apply M^dagger to vec(A) -> vec(B), then estimate
+#     Tr[B rho_noisy].  This is the pipeline a hardware experiment uses with
+#     shadow tomography: A is mitigated classically once the noise is known, 
+#     while the samples come from the physical noisy state.  Mathematically 
+#     yields the same scalar as mitigate_state, but it is the right object 
+#     to feed into a shadow estimator (we just compute it via TN here for 
+#     cross-checking).
+# ---------------------------------------------------------------------------
+PAULI_VEC = {
+    "I": np.array([1, 0, 0,  1], dtype=complex),
+    "X": np.array([0, 1, 1,  0], dtype=complex),
+    "Y": np.array([0, -1j, 1j, 0], dtype=complex),
+    "Z": np.array([1, 0, 0, -1], dtype=complex),
+}
+
+
+def vec_observable_mps(pauli_terms, n):
+    """Build vec(A) as a phys-4 MPS for A = sum_i c_i P_i.
+
+    pauli_terms : list of (coeff, length-n string of 'I/X/Y/Z').
+    Bond dim = number of terms (no compression yet).
+    """
+    k = len(pauli_terms)
+    arrays = []
+    for q in range(n):
+        if q == 0:
+            arr = np.zeros((1, k, 4), dtype=complex)
+            for i, (c, ps) in enumerate(pauli_terms):
+                arr[0, i, :] = c * PAULI_VEC[ps[q]]
+        elif q == n - 1:
+            arr = np.zeros((k, 1, 4), dtype=complex)
+            for i, (_c, ps) in enumerate(pauli_terms):
+                arr[i, 0, :] = PAULI_VEC[ps[q]]
+        else:
+            arr = np.zeros((k, k, 4), dtype=complex)
+            for i, (_c, ps) in enumerate(pauli_terms):
+                arr[i, i, :] = PAULI_VEC[ps[q]]
+        arrays.append(arr)
+    return qtn.MatrixProductState(arrays, shape="lrp")
+
+
+def apply_M_dagger(vec_obs, n, depth, angles_per_layer, gens,
+                   max_bond, cutoff=1e-12):
+    """Apply M^dagger (Heisenberg adjoint of the TEM map) to vec(A) -> vec(B).
+
+    From M_l = V_l . M_{l-1} . V_l^{-1} . Lambda_l^{-1}  with Lambda^dag = Lambda
+    and V^dag = V^{-1}, the adjoint recursion is
+        M_l^dag = Lambda_l^{-1} . V_l . M_{l-1}^dag . V_l^{-1}.
+    Applied right-to-left on vec(A), this gives the factor sequence
+        Phase 1: V_L^{-1}, V_{L-1}^{-1}, ..., V_2^{-1}
+        Then:    Lambda_1^{-1}
+        Phase 2: V_2, Lambda_2^{-1}, V_3, Lambda_3^{-1}, ..., V_L, Lambda_L^{-1}.
+    """
+    state = vec_obs.copy()
+
+    # Phase 1: peel all unitaries V_L^{-1} ... V_2^{-1}
+    for l in range(depth - 1, 0, -1):
+        state = apply_unitary_layer_inverse(state, n, angles_per_layer[l],
+                                            max_bond, cutoff)
+    # Lambda_1^{-1}
+    state = apply_noise_sweep(state, gens, n, max_bond, cutoff, inverse=True)
+
+    # Phase 2: alternate V_l forward, Lambda_l^{-1} for l = 2..L
+    for l in range(1, depth):
+        state = apply_unitary_layer_forward(state, n, angles_per_layer[l],
+                                            max_bond, cutoff)
+        state = apply_noise_sweep(state, gens, n, max_bond, cutoff, inverse=True)
+    return state
+
+
+print("\nBuilding ideal and noisy vec-MPS via per-layer pipeline ...")
+vec_ideal,    angles_ideal_unused = run_per_layer_pipeline(
+    NQUBITS, DEPTH, [],         COMPRESS_BOND, seed=SEED)
+vec_noisy,    angles_per_layer    = run_per_layer_pipeline(
+    NQUBITS, DEPTH, generators, COMPRESS_BOND, seed=SEED)
+print(f"  ideal  vec MPS max bond = {vec_ideal.max_bond()}")
+print(f"  noisy  vec MPS max bond = {vec_noisy.max_bond()}")
+
+print("Applying TEM mitigation map M = N^{-1} ...")
+vec_mitig = mitigate_state(vec_noisy, NQUBITS, DEPTH,
+                           angles_per_layer, generators, COMPRESS_BOND)
+print(f"  mitig  vec MPS max bond = {vec_mitig.max_bond()}")
+
+print("Building vec(A) and vec(B = M^dag(A)) for observable-side TEM ...")
+OBS_PAULI_TERMS = obs_to_pauli_strings(OBSERVABLE, NQUBITS)
+vec_A = vec_observable_mps(OBS_PAULI_TERMS, NQUBITS)
+print(f"  vec(A) max bond = {vec_A.max_bond()}")
+
+# Method 1 (Form B, direct): apply M^dag's factors to vec(A) on the fly.
+vec_B_direct = apply_M_dagger(vec_A, NQUBITS, DEPTH, angles_per_layer,
+                              generators, COMPRESS_BOND)
+print(f"  Method 1 (direct):    vec(B) max bond = {vec_B_direct.max_bond()}")
+
+
+# ---------------------------------------------------------------------------
+# 5c. Standalone MPO construction of M^dag (paper App. G, middle-out)
+# ---------------------------------------------------------------------------
+# Alternative to apply_M_dagger: construct M^dag as a single phys-4 (l,r,u,d)
+# MPO via the middle-out recursion of Filippov et al. (2307.11740 App. G):
+#     M_l^dag = Lambda_l^{-1} ∘ V_l ∘ M_{l-1}^dag ∘ V_l^{-1},
+#     M_1^dag = Lambda_1^{-1}.
+# Each iteration sandwiches the previous M_{l-1}^dag with V_l on the left and
+# V_l^{-1} on the right, then composes Lambda_l^{-1} on the left.  Each layer
+# MPO is built from sub-MPO factors and compressed; the final M^dag MPO can
+# be applied to vec(A) -- the result must match the direct apply_M_dagger
+# output within MPO truncation.
+
+def identity_mpo_phys4(n):
+    """Identity superoperator as phys-4 MPO: each site = I_{4x4}, bond 1."""
+    I4 = np.eye(4, dtype=complex)
+    arrays = []
+    for q in range(n):
+        if q == 0 or q == n - 1:
+            arrays.append(I4.reshape(1, 4, 4))
+        else:
+            arrays.append(I4.reshape(1, 1, 4, 4))
+    return qtn.MatrixProductOperator(arrays, shape="lrud")
+
+
+def single_qubit_super_mpo(U, q, n):
+    """1q super-op kron(U, U*) on site q, identity elsewhere.  Bond 1."""
+    S = np.kron(U, U.conj()).astype(complex)
+    I4 = np.eye(4, dtype=complex)
+    arrays = []
+    for site in range(n):
+        T = S if site == q else I4
+        if site == 0 or site == n - 1:
+            arrays.append(T.reshape(1, 4, 4))
+        else:
+            arrays.append(T.reshape(1, 1, 4, 4))
+    return qtn.MatrixProductOperator(arrays, shape="lrud")
+
+
+def two_qubit_super_mpo(U2, q, n):
+    """2q super-op on (q, q+1) via SVD across the bond.  Bond <= 4 across
+    the support, 1 elsewhere."""
+    G = gate_super_2q(U2)                              # (u0, u1, d0, d1)
+    G_re = G.transpose(0, 2, 1, 3).reshape(16, 16)     # rows (u0,d0), cols (u1,d1)
+    Uu, s, Vh = np.linalg.svd(G_re, full_matrices=False)
+    chi = int((s > 1e-12).sum())
+    Uu, s, Vh = Uu[:, :chi], s[:chi], Vh[:chi, :]
+    sqrt_s = np.sqrt(s)
+    A_site = (Uu * sqrt_s).reshape(4, 4, chi)          # (u0, d0, r)
+    B_site = (sqrt_s[:, None] * Vh).reshape(chi, 4, 4) # (l, u1, d1)
+    A_lrud = A_site.transpose(2, 0, 1)                 # (r=chi, u, d)
+    I4 = np.eye(4, dtype=complex)
+    arrays = []
+    for site in range(n):
+        if site == q:
+            arrays.append(A_lrud if q == 0 else A_lrud[None, :, :, :])
+        elif site == q + 1:
+            arrays.append(B_site if site == n - 1
+                          else B_site[:, None, :, :])
+        elif site == 0 or site == n - 1:
+            arrays.append(I4.reshape(1, 4, 4))
+        else:
+            arrays.append(I4.reshape(1, 1, 4, 4))
+    return qtn.MatrixProductOperator(arrays, shape="lrud")
+
+
+def build_unitary_layer_mpo(n, angles, max_bond, cutoff=1e-12):
+    """V_l = (CZ chain ascending) ∘ (RY layer) as one MPO."""
+    M = identity_mpo_phys4(n)
+    for q, a in enumerate(angles):
+        M = single_qubit_super_mpo(ry_matrix(a), q, n).apply(M)
+        M.compress(max_bond=max_bond, cutoff=cutoff)
+    for q in range(n - 1):
+        M = two_qubit_super_mpo(CZ_MATRIX, q, n).apply(M)
+        M.compress(max_bond=max_bond, cutoff=cutoff)
+    return M
+
+
+def build_inverse_unitary_layer_mpo(n, angles, max_bond, cutoff=1e-12):
+    """V_l^{-1} = (RY(-θ) layer) ∘ (CZ chain descending) as one MPO."""
+    M = identity_mpo_phys4(n)
+    for q in range(n - 2, -1, -1):
+        M = two_qubit_super_mpo(CZ_MATRIX, q, n).apply(M)
+        M.compress(max_bond=max_bond, cutoff=cutoff)
+    for q, a in enumerate(angles):
+        M = single_qubit_super_mpo(ry_matrix(-a), q, n).apply(M)
+        M.compress(max_bond=max_bond, cutoff=cutoff)
+    return M
+
+
+def build_full_noise_inverse_mpo(gens, n, max_bond, cutoff=1e-12):
+    """Lambda^{-1} = prod_k Lambda_k^{-1} as one MPO (compressed)."""
+    M = identity_mpo_phys4(n)
+    for g in gens:
+        M = build_inverse_generator_mpo(g, n).apply(M)
+        M.compress(max_bond=max_bond, cutoff=cutoff)
+    return M
+
+
+def build_M_dag_mpo(n, depth, angles_per_layer, gens, max_bond, cutoff=1e-12):
+    """Middle-out construction of M^dag as a single MPO.
+
+       Recursion (adjoint form of paper Eq. 1):
+           M_l^dag = Lambda_l^{-1} . V_l . M_{l-1}^dag . V_l^{-1},
+           M_1^dag = Lambda_1^{-1}.
+       In quimb, A.apply(B) computes the operator product A · B such that
+       (A · B)(ψ) = A(B(ψ)); we wrap M_{l-1}^dag with V on the left and
+       V^{-1} on the right via two successive .apply() calls, then compose
+       Lambda_l^{-1} on the left."""
+    M = build_full_noise_inverse_mpo(gens, n, max_bond, cutoff)   # M_1^dag
+    for l in range(1, depth):
+        Lambda_inv = build_full_noise_inverse_mpo(gens, n, max_bond, cutoff)
+        V = build_unitary_layer_mpo(n, angles_per_layer[l],
+                                    max_bond, cutoff)
+        V_inv = build_inverse_unitary_layer_mpo(n, angles_per_layer[l],
+                                                max_bond, cutoff)
+        M = M.apply(V_inv)
+        M.compress(max_bond=max_bond, cutoff=cutoff)
+        M = V.apply(M)
+        M.compress(max_bond=max_bond, cutoff=cutoff)
+        M = Lambda_inv.apply(M)
+        M.compress(max_bond=max_bond, cutoff=cutoff)
+    return M
+
+
+# Method 2 (Form B, MPO): build M^dag as a standalone MPO, then apply to vec(A).
+M_dag_mpo = build_M_dag_mpo(NQUBITS, DEPTH, angles_per_layer, generators,
+                            COMPRESS_BOND)
+vec_B_mpo = M_dag_mpo.apply(vec_A)
+vec_B_mpo.compress(max_bond=COMPRESS_BOND)
+print(f"  Method 2 (MPO build): M_dag MPO bond = {M_dag_mpo.max_bond()}, "
+      f"vec(B) bond = {vec_B_mpo.max_bond()}")
+
+# Pick the production vec_B from VEC_B_METHOD; both feed the same sampler.
+vec_B = vec_B_direct if VEC_B_METHOD == "direct" else vec_B_mpo
+print(f"  Production sampler uses Method '{VEC_B_METHOD}' "
+      f"(vec(B) bond = {vec_B.max_bond()})")
+
+
+# ---------------------------------------------------------------------------
+# 6. Partial trace via TN contraction with vec(I) on the complement of support
+# ---------------------------------------------------------------------------
+def reduced_rho(vec_mps, support, n):
+    """Partial trace of a vec(rho) MPS down to the qubits in `support`.
+
+    vec(I) = (1, 0, 0, 1) is contracted onto the physical leg of every site
+    NOT in `support`; the remaining legs are reordered so the output is the
+    reduced density matrix indexed in the order given by `support`.
+
+    Parameters
+    ----------
+    vec_mps : qtn.MatrixProductState
+        Phys-4 MPS holding vec(rho).
+    support : iterable of int
+        Ordered qubit indices to keep.  k = len(support).
+    n : int
+        Total number of qubits.
+
+    Returns
+    -------
+    np.ndarray of shape (2**k, 2**k)
+        rho_support with row index (a_0, ..., a_{k-1}) and column index
+        (b_0, ..., b_{k-1}) following the `support` ordering.
+    """
+    support = tuple(support)
+    k = len(support)
+    tn = vec_mps.copy()
+    vec_I = np.array([1.0, 0.0, 0.0, 1.0], dtype=complex)
+    for site in range(n):
+        if site not in support:
+            tn |= qtn.Tensor(vec_I, inds=[vec_mps.site_ind(site)])
+    out_inds = tuple(vec_mps.site_ind(s) for s in support)
+    res = (tn ^ all).transpose(*out_inds).data        # shape (4,) * k
+    # Each axis carries alpha_i = 2*a_i + b_i.  Split (4,)*k -> (2, 2)*k =
+    # (a_0, b_0, a_1, b_1, ...), then group rows (a's) before cols (b's).
+    rho_split = res.reshape((2,) * (2 * k))
+    perm = tuple(range(0, 2 * k, 2)) + tuple(range(1, 2 * k, 2))
+    return rho_split.transpose(perm).reshape(2 ** k, 2 ** k)
+
+
+def expect_B_rho_tn(vec_B, vec_rho, n):
+    """Tr[B rho] via TN contraction (no dense 2^n materialisation).
+
+    Tr[B rho] = sum_alpha vec(B^T)[alpha] * vec(rho)[alpha], and the
+    per-qubit transpose B -> B^T acts on each phys-4 leg as the row/col
+    swap a <-> b in alpha = 2a+b, i.e. the permutation [0, 2, 1, 3].
+    Permute each phys leg of vec(B), then contract with vec(rho) on the
+    matching site indices (no conjugation).  Cost ~ n * (D_B * D_rho)^2 * 4.
+    """
+    perm = [0, 2, 1, 3]
+    b = vec_B.copy()
+    for site in range(n):
+        t = b[site]
+        phys_ind = b.site_ind(site)
+        ax = t.inds.index(phys_ind)
+        t.modify(data=np.take(t.data, perm, axis=ax))
+    # Make b's internal bonds unique from vec_rho's, then combine.  Phys legs
+    # share names ('k{i}') across both MPSs, so combining auto-contracts them.
+    site_inds = {b.site_ind(i) for i in range(n)}
+    b_inner = [ix for ix in b.ind_map.keys() if ix not in site_inds]
+    b.reindex_({ix: ix + "_btr" for ix in b_inner})
+    tn = b | vec_rho.copy()
+    res = tn ^ all
+    return complex(res.data if isinstance(res, qtn.Tensor) else res)
+
+
+# ---------------------------------------------------------------------------
+# 7. Observable, PTM eigenvalues, SIC sampling, shadow estimators
+# ---------------------------------------------------------------------------
+OBS_SUPPORT = obs_support(OBSERVABLE)
+H_sup = obs_dense_on_support(OBSERVABLE, OBS_SUPPORT)
+
+rho_obs_ideal = reduced_rho(vec_ideal, OBS_SUPPORT, NQUBITS)
+rho_obs_noisy = reduced_rho(vec_noisy, OBS_SUPPORT, NQUBITS)
+rho_obs_mitig = reduced_rho(vec_mitig, OBS_SUPPORT, NQUBITS)
+print(f"\nrho_{OBS_SUPPORT} trace (ideal): {np.trace(rho_obs_ideal).real:.6f}")
+print(f"rho_{OBS_SUPPORT} trace (noisy): {np.trace(rho_obs_noisy).real:.6f}")
+print(f"rho_{OBS_SUPPORT} trace (mitig): {np.trace(rho_obs_mitig).real:.6f}")
+
+# Per-term ideal expectations and SPL PTM eigenvalues; cached for the
+# DEPTH=1 sanity check and the 1/ev shadow estimator below.
+obs_terms_sup = obs_terms_on_support(OBSERVABLE, OBS_SUPPORT)
+per_term_ideal = [np.trace(P @ rho_obs_ideal).real for P, _ in obs_terms_sup]
+per_term_spl_ev = [
+    spl_eigenvalue("".join(p for _, p in term),
+                   tuple(q for q, _ in term), generators, NQUBITS)
+    for _, term in OBSERVABLE
+]
+
+exp_ideal = np.trace(H_sup @ rho_obs_ideal).real
+exp_noisy = np.trace(H_sup @ rho_obs_noisy).real
+exp_mitig = np.trace(H_sup @ rho_obs_mitig).real
+
+# TEM map should classically recover <A>_ideal up to truncation error.
+delta_mitig = abs(exp_mitig - exp_ideal)
+print(f"\nTEM-map cross-check (DEPTH={DEPTH}): "
+      f"<H>_mitig = {exp_mitig:+.6f}, <H>_ideal = {exp_ideal:+.6f}, "
+      f"|delta| = {delta_mitig:.2e}")
+
+# Observable-side cross-check: Tr[B rho_noisy] with B = M^dag(A) must equal
+# the state-side Tr[A rho_mitig] up to MPO truncation error in computing B.
+# Computed via TN inner product (per-leg [0,2,1,3] swap on vec(B), then
+# no-conjugation MPS-MPS contraction with vec(rho_noisy)).
+# Obs-side: compute <H>_obs via BOTH builds of vec(B), report side by side.
+exp_obs_direct = expect_B_rho_tn(vec_B_direct, vec_noisy, NQUBITS).real
+exp_obs_mpo    = expect_B_rho_tn(vec_B_mpo,    vec_noisy, NQUBITS).real
+delta_methods  = abs(exp_obs_direct - exp_obs_mpo)
+exp_obs_side   = exp_obs_direct if VEC_B_METHOD == "direct" else exp_obs_mpo
+delta_obs      = abs(exp_obs_side - exp_mitig)
+print(f"Obs-side cross-check (DEPTH={DEPTH}):")
+print(f"  Method 1 (direct):  <H>_obs = {exp_obs_direct:+.6f}, "
+      f"|delta vs <H>_state| = {abs(exp_obs_direct - exp_mitig):.2e}")
+print(f"  Method 2 (MPO):     <H>_obs = {exp_obs_mpo:+.6f}, "
+      f"|delta vs <H>_state| = {abs(exp_obs_mpo - exp_mitig):.2e}")
+print(f"  Method 1 vs Method 2: |delta| = {delta_methods:.2e}")
+print(f"  -> production uses '{VEC_B_METHOD}': <H>_obs = {exp_obs_side:+.6f}")
+
+
+predicted_noisy = sum(ev * c * e_id for (c, _), ev, e_id
+                      in zip(OBSERVABLE, per_term_spl_ev, per_term_ideal))
+
+
+sic_dirs = np.array([
+    [0, 0, 1],
+    [2 * np.sqrt(2) / 3, 0, -1 / 3],
+    [-np.sqrt(2) / 3,  np.sqrt(6) / 3, -1 / 3],
+    [-np.sqrt(2) / 3, -np.sqrt(6) / 3, -1 / 3],
+])
+PI = np.array([(I2 + v[0] * X + v[1] * Y + v[2] * Z) / 4 for v in sic_dirs])
+DUAL = np.array([6 * Pk - I2 for Pk in PI])
+
+def sic_probs_on_support(rho_sup):
+    """Joint SIC outcome probabilities P(k_0,...,k_{|sup|-1}) from the
+    reduced density matrix on the observable's support.  Returns a real
+    (4,)^k probability tensor, normalised."""
+    k = int(np.log2(rho_sup.shape[0]))
+    probs = np.zeros((4,) * k)
+    for idx in np.ndindex(probs.shape):
+        PI_full = np.array([[1.0 + 0j]])
+        for ki in idx:
+            PI_full = np.kron(PI_full, PI[ki])
+        probs[idx] = np.trace(PI_full @ rho_sup).real
+    probs = np.clip(probs, 0.0, None)
+    return probs / probs.sum()
+
+
+def sample_outcomes_on_support(probs_table, n_shots, rng_):
+    """Sample n_shots joint SIC outcomes from a (4,)^k probability tensor.
+    Returns array of shape (n_shots, k) with values in {0,1,2,3}."""
+    k = probs_table.ndim
+    flat = rng_.choice(4 ** k, size=n_shots, p=probs_table.ravel())
+    out = np.empty((n_shots, k), dtype=np.int8)
+    rem = flat
+    for q in range(k - 1, -1, -1):
+        out[:, q] = rem % 4
+        rem //= 4
+    return out
+
+
+def shadow_decomposed(outcomes, dual, terms):
+    """Dual-frame shadow estimator on a support of size k = outcomes.shape[1].
+    Each row of `outcomes` is a tuple of SIC indices; `terms` is a list of
+    (P_i on support as a 2^k x 2^k matrix, coefficient c_i)."""
+    val = 0.0 + 0.0j
+    for ks in outcomes:
+        Dk = np.array([[1.0 + 0j]])
+        for ki in ks:
+            Dk = np.kron(Dk, dual[ki])
+        for op, f in terms:
+            val += f * np.trace(op @ Dk)
+    return (val / len(outcomes)).real
+
+
+probs = sic_probs_on_support(rho_obs_noisy)
+raw_terms = [(P, c) for P, c in obs_terms_sup]
+
+raw_estimates = np.empty(N_TRIALS)
+for t in range(N_TRIALS):
+    out = sample_outcomes_on_support(probs, N_SHOTS, rng)
+    raw_estimates[t] = shadow_decomposed(out, DUAL, raw_terms)
+
+raw_mean, raw_std = raw_estimates.mean(), raw_estimates.std(ddof=1)
+
+
+# ---------------------------------------------------------------------------
+# 7c. Paper-style per-shot TN shadow estimator (Appendix D 3 of 2307.11740)
+# ---------------------------------------------------------------------------
+# For each shot s, IC-POVM outcome k(s) = (k_0,...,k_{n-1}) is drawn from the
+# joint P(k) = Tr[(⊗_q PI[k_q]) rho_noisy]; the dual snapshot D_{k(s)} is the
+# bond-1 product ⊗_q DUAL[k_q]; the per-shot scalar ξ(s) = Tr[B · D_{k(s)}].
+# The estimator (1/S) Σ_s ξ(s) is the paper's eq. (D.4).
+#
+# Implementation is fully polynomial in n -- no 4^n materialisation:
+#   - Outcomes are sampled by sequential conditional sampling from vec(rho):
+#     sweep left-to-right; at site q the conditional P(k_q | k_0,...,k_{q-1})
+#     is a 4-way evaluation of the partial contraction (left history × site
+#     tensor with vec(PI[k])^* × right environment with vec(I) marginalised).
+#     Cost per shot ~ n * D_rho^2 * 4.
+#   - ξ(s) is the chain product over sites of vec(B)^T tensors contracted
+#     with vec(DUAL[k_q]) -- same Step-1 inner product (expect_B_rho_tn) on
+#     a bond-1 vec(D_k) product MPS, written directly in numpy for speed.
+#     Cost per shot ~ n * D_B^2 * 4.
+# Both kernels reuse pre-computed per-site numpy arrays built once.
+
+def mps_to_lrp_arrays(mps, n):
+    """Extract per-site MPS tensors as (l, r, p) numpy arrays.  Handles two
+    boundary conventions: tensors built with an explicit dim-1 left/right
+    bond (as in vec_observable_mps) and tensors with only the open bond
+    (as in vec_zero_state_mps).  Any trivial dim-1 leftover bond is folded
+    into the produced l/r axis; missing bonds are inserted as a new dim-1
+    axis."""
+    arrays = []
+    for q in range(n):
+        t = mps[q]
+        phys = mps.site_ind(q)
+        non_phys = [ix for ix in t.inds if ix != phys]
+        right = left = None
+        if q < n - 1:
+            common = set(non_phys) & set(mps[q + 1].inds)
+            if common:
+                right = next(iter(common))
+        if q > 0:
+            common = set(non_phys) & set(mps[q - 1].inds)
+            if common:
+                left = next(iter(common))
+        trivial = [ix for ix in non_phys if ix != right and ix != left]
+        # Promote a trivial dim-1 axis at the boundary into the missing side.
+        if left is None and q == 0 and trivial:
+            left = trivial.pop(0)
+        if right is None and q == n - 1 and trivial:
+            right = trivial.pop(0)
+        order = ([left] if left is not None else []) + \
+                ([right] if right is not None else []) + [phys]
+        # Any further leftover trivial indices (shouldn't happen for an MPS)
+        # would go in front and get squeezed out.
+        order = trivial + order
+        data = t.transpose(*order).data
+        for _ in trivial:
+            data = data[0]
+        if left is None:
+            data = data[None, ...]
+        if right is None:
+            data = data[:, None, :]
+        arrays.append(np.asarray(data, dtype=complex))
+    return arrays
+
+
+def build_sic_sampler(vec_rho, n):
+    """Pre-process vec(rho) for sequential SIC outcome sampling.
+    Returns (A_pi, R) where A_pi[q] has shape (4, l_q, r_q) — vec(rho)[q]
+    with phys leg contracted onto vec(PI[k])^* for each k — and R[q] has
+    shape (l_q,) — the right environment with vec(I) marginalised on
+    sites q..n-1.  Pre-computed once, used per shot."""
+    vec_I = np.array([1.0, 0.0, 0.0, 1.0], dtype=complex)
+    PI_conj = np.stack([PI[k].ravel().conj() for k in range(4)])     # (4, 4)
+    arrays = mps_to_lrp_arrays(vec_rho, n)
+    A_pi = [np.einsum('lrp,kp->klr', A, PI_conj) for A in arrays]
+    A_I = [np.einsum('lrp,p->lr', A, vec_I) for A in arrays]
+    R = [None] * (n + 1)
+    R[n] = np.ones(1, dtype=complex)
+    for q in range(n - 1, -1, -1):
+        R[q] = A_I[q] @ R[q + 1]
+    return A_pi, R
+
+
+def build_xi_kernel(vec_B, n):
+    """Pre-process vec(B) for per-shot ξ_k = Tr[B · D_k] evaluation.
+    Returns BT_dual[q] of shape (4, l_q, r_q) — vec(B)[q] with its phys
+    leg first permuted by [0,2,1,3] (the per-qubit transpose B → B^T from
+    Step 1) and then contracted with vec(DUAL[k]) for each k.
+    Per-shot ξ_k(s) = chain-product of BT_dual[q][k_q(s)]."""
+    perm = np.array([0, 2, 1, 3])
+    DUAL_vec = np.stack([DUAL[k].ravel() for k in range(4)])         # (4, 4)
+    M = DUAL_vec[:, perm]                          # M[k, beta] = vec(D_k)[perm[beta]]
+    arrays = mps_to_lrp_arrays(vec_B, n)
+    return [np.einsum('lrp,kp->klr', A, M) for A in arrays]
+
+
+def sample_xi(A_pi, R, BT_dual, n, n_shots, rng):
+    """Sequential SIC sampling + ξ evaluation, batched across all n_shots
+    shots (vectorised in numpy).  Returns a real array of length n_shots.
+    Cost per trial: O(n · n_shots · D^2 · 4)."""
+    # Left environments for all shots, initially all 1.
+    L = np.ones((n_shots, 1), dtype=complex)
+    ks = np.empty((n_shots, n), dtype=np.int8)
+    for q in range(n):
+        # tmp[s, k, r] = sum_l L[s, l] · A_pi[q][k, l, r]
+        tmp = np.einsum('sl,klr->skr', L, A_pi[q])              # (S, 4, r_q)
+        # unnormalised conditional probs[s, k] = sum_r tmp[s, k, r] · R[q+1][r]
+        probs = (tmp @ R[q + 1]).real                           # (S, 4)
+        probs = np.clip(probs, 0.0, None)
+        sums = probs.sum(axis=1, keepdims=True)
+        probs = np.where(sums > 0.0, probs / sums, np.full_like(probs, 0.25))
+        # Inverse-CDF sampling, per row.
+        cum = probs.cumsum(axis=1)
+        u = rng.random(n_shots) * cum[:, -1]
+        k_q = (cum > u[:, None]).argmax(axis=1).astype(np.int8)
+        ks[:, q] = k_q
+        # Update L: L[s, :] = tmp[s, k_q[s], :]
+        L = tmp[np.arange(n_shots), k_q, :]
+    # ξ(s) via chain-product, batched.
+    xi_L = np.ones((n_shots, 1), dtype=complex)
+    for q in range(n):
+        M = BT_dual[q][ks[:, q]]                                # (S, l_q, r_q)
+        xi_L = np.einsum('sl,slr->sr', xi_L, M)
+    return xi_L.squeeze(axis=1).real
+
+
+print("\nPaper-style per-shot TN shadow (polynomial-cost sequential MPS "
+      "sampling) ...")
+A_pi, R_env = build_sic_sampler(vec_noisy, NQUBITS)
+BT_dual = build_xi_kernel(vec_B, NQUBITS)
+print(f"  Pre-computed sampler arrays (vec_rho bond <= {vec_noisy.max_bond()},"
+      f" vec_B bond <= {vec_B.max_bond()}).")
+
+paper_estimates = np.empty(N_TRIALS)
+last_xi_shots = None
+for t in range(N_TRIALS):
+    last_xi_shots = sample_xi(A_pi, R_env, BT_dual, NQUBITS, N_SHOTS, rng)
+    paper_estimates[t] = last_xi_shots.mean()
+paper_mean, paper_std = paper_estimates.mean(), paper_estimates.std(ddof=1)
+print(f"Paper-style TEM shadow ({N_TRIALS} trials x {N_SHOTS} shots):")
+print(f"  <H>_paper = {paper_mean:+.6f} +/- {paper_std:.4f}    "
+      f"bias = {paper_mean - exp_ideal:+.4f}    "
+      f"(target exp_obs_side = {exp_obs_side:+.6f})")
+
+# Empirical per-shot shadow norm from the actual shots (paper's measurement-
+# overhead diagnostic, Appendix K).
+emp_shadow_norm = last_xi_shots.std(ddof=1)
+print(f"  empirical shadow norm sqrt(Var[xi]) = {emp_shadow_norm:.4f}  =>  "
+      f"per-trial std on mean = {emp_shadow_norm / np.sqrt(N_SHOTS):.4f}  "
+      f"(observed across trials: {paper_std:.4f})")
+
+
+# ---------------------------------------------------------------------------
+# 8. Output and plot
+# ---------------------------------------------------------------------------
+print("\n" + "=" * 70)
+print(f"  <H = {OBSERVABLE_LABEL}>   (TN-only SPL TEM, "
+      f"compress bond <= {COMPRESS_BOND})")
+print("=" * 70)
+per_term_str = ", ".join(
+    f"<{ps[min(OBS_SUPPORT):max(OBS_SUPPORT)+1]}>={e:+.4f}"
+    for (_, ps), e in zip(OBS_PAULI_TERMS, per_term_ideal))
+print(f"  ideal           : {exp_ideal:+.6f}    ({per_term_str})")
+print(f"  noisy (vec MPS) : {exp_noisy:+.6f}    bias = {exp_noisy - exp_ideal:+.4f}")
+print(f"  TEM (M-map TN)  : {exp_mitig:+.6f}    bias = {exp_mitig - exp_ideal:+.4f}")
+print(f"  shadow raw      : {raw_mean:+.6f} +/- {raw_std:.4f}    "
+      f"bias = {raw_mean - exp_ideal:+.4f}")
+print(f"  shadow + B (TN) : {paper_mean:+.6f} +/- {paper_std:.4f}    "
+      f"bias = {paper_mean - exp_ideal:+.4f}    [paper Appendix D 3]")
+print("=" * 70)
+print(f"  PTM cross-check (DEPTH=1 noise): predicted noisy = {predicted_noisy:+.6f}, "
+      f"TN noisy = {exp_noisy:+.6f}, |delta| = {abs(predicted_noisy-exp_noisy):.2e}")
+
+# Bar-chart data (rendered later as an inset of the convergence plot).
+bar_labels = ["ideal (TN)", "noisy (TN)", "ideal + TEM",
+               "shadow raw", "shadow + TEM"]
+bar_values = [exp_ideal, exp_noisy, exp_mitig, raw_mean, paper_mean]
+bar_errs   = [0.0, 0.0, 0.0, raw_std, paper_std]
+bar_colors = ["#3b82f6", "#ef4444", "#10b981", "#f59e0b", "#0ea5e9"]
+
+
+# ---------------------------------------------------------------------------
+# 9. Convergence sweep: <H> versus shot count
+# ---------------------------------------------------------------------------
+SHOT_GRID = [1000, 3000, 10000, 30000, 100000, 1000000]
+N_TRIALS_SWEEP = N_TRIALS
+
+print(f"\nShot-count sweep: {SHOT_GRID}, {N_TRIALS_SWEEP} trials per point ...")
+raw_grid_mean = np.empty(len(SHOT_GRID))
+raw_grid_std = np.empty(len(SHOT_GRID))
+paper_grid_mean = np.empty(len(SHOT_GRID))
+paper_grid_std = np.empty(len(SHOT_GRID))
+
+for j, n_shots in enumerate(SHOT_GRID):
+    raws = np.empty(N_TRIALS_SWEEP)
+    papers = np.empty(N_TRIALS_SWEEP)
+    for t in range(N_TRIALS_SWEEP):
+        out = sample_outcomes_on_support(probs, n_shots, rng)
+        raws[t] = shadow_decomposed(out, DUAL, raw_terms)
+        papers[t] = sample_xi(A_pi, R_env, BT_dual,
+                              NQUBITS, n_shots, rng).mean()
+    raw_grid_mean[j] = raws.mean()
+    raw_grid_std[j]  = raws.std(ddof=1)
+    paper_grid_mean[j] = papers.mean()
+    paper_grid_std[j]  = papers.std(ddof=1)
+    print(f"  N={n_shots:6d} : raw = {raws.mean():+.4f} +/- {raws.std(ddof=1):.4f}    "
+          f"paper TEM = {papers.mean():+.4f} +/- {papers.std(ddof=1):.4f}")
+
+fig, ax = plt.subplots(figsize=(10.0, 6.2))
+
+# Vertical band marking the shot count used for the bar-chart inset.
+ax.axvline(N_SHOTS, color="grey", linewidth=8, alpha=0.18, zorder=0,
+            label=f"bar-chart shot count  (N={N_SHOTS})")
+
+# Reference horizontals: ideal (dashed blue), noisy exact (dashed red),
+# TEM M-map exact (dotted green -- the asymptote 'shadow + TEM' targets).
+ax.axhline(exp_ideal, color="#3b82f6", linestyle="--", linewidth=1.4,
+            label=f"ideal (TN)  ({exp_ideal:+.4f})")
+ax.axhline(exp_noisy, color="#ef4444", linestyle="--", linewidth=1.4,
+            label=f"noisy (TN)  ({exp_noisy:+.4f})")
+ax.axhline(exp_mitig, color="#10b981", linestyle=":", linewidth=1.8,
+            label=f"ideal + TEM  ({exp_mitig:+.4f})")
+
+# Convergence curves (legend labels carry converged estimate at the largest N).
+_raw_label = (f"shadow raw  ({raw_grid_mean[-1]:+.4f} $\\pm$ "
+              f"{raw_grid_std[-1]:.4f} @ N={SHOT_GRID[-1]})")
+_paper_label = (f"shadow + TEM  ({paper_grid_mean[-1]:+.4f} $\\pm$ "
+                f"{paper_grid_std[-1]:.4f} @ N={SHOT_GRID[-1]})")
+ax.errorbar(SHOT_GRID, raw_grid_mean, yerr=raw_grid_std,
+            fmt="o-", color="#f59e0b", capsize=4, label=_raw_label)
+ax.errorbar(SHOT_GRID, paper_grid_mean, yerr=paper_grid_std,
+            fmt="^-", color="#0ea5e9", capsize=4, label=_paper_label)
+ax.set_xscale("log")
+ax.set_xlabel("number of shots")
+ax.set_ylabel(rf"$\langle {OBSERVABLE_LABEL[1:-1]} \rangle$ (layer = RY + CZ, noise = Pauli (3x{NQUBITS} 1qb gens + {NQUBITS-1} 2qb ZZ gens))")
+ax.set_title(
+    f"Shot-count convergence  (N_trials: {N_TRIALS_SWEEP}, B-method: {VEC_B_METHOD}, "
+    f"$\chi \leq {COMPRESS_BOND}$, N_qb:{NQUBITS}, L:{DEPTH})"
+)
+ax.grid(True, which="both", alpha=0.25)
+ax.legend(loc="upper right", fontsize=9)
+
+# Inset: bar chart of single-N (= N_SHOTS) results, anchored at bottom-right.
+# Use numeric x positions + explicit tick labels to avoid the parent's
+# log-numeric x-axis unit registry clashing with categorical strings.
+ax_in = ax.inset_axes([0.62, 0.05, 0.35, 0.35], zorder=5)
+ax_in.set_facecolor("white")
+for spine in ax_in.spines.values():
+    spine.set_edgecolor("black")
+    spine.set_linewidth(0.8)
+_xpos = np.arange(len(bar_labels))
+in_bars = ax_in.bar(_xpos, bar_values, yerr=bar_errs,
+                    color=bar_colors, alpha=0.9, capsize=3, ecolor="gray")
+ax_in.set_xticks(_xpos)
+ax_in.set_xticklabels(bar_labels, rotation=30, fontsize=7, ha="right")
+ax_in.axhline(exp_ideal, linestyle="--", linewidth=0.8,
+              color="#3b82f6", alpha=0.6)
+ax_in.set_title(
+    f"shadow estimators @ N={N_SHOTS} ({N_TRIALS} trials)", fontsize=9)
+ax_in.tick_params(axis="y", labelsize=7)
+for bar, v in zip(in_bars, bar_values):
+    ax_in.text(bar.get_x() + bar.get_width() / 2, v, f"{v:+.3f}",
+               ha="center", va="bottom" if v >= 0 else "top", fontsize=6)
+ax_in.grid(True, alpha=0.2, axis="y")
+
+plt.tight_layout()
+_fname = f"TEM_{obs_name}_N{NQUBITS}_L{DEPTH}_chi{COMPRESS_BOND}_{VEC_B_METHOD}.pdf"
+plt.savefig(_fname, dpi=300)
+print(f"\nSaved combined plot to {_fname}")
+
+

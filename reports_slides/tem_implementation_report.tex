@@ -1,0 +1,814 @@
+\documentclass[11pt]{article}
+
+% ───────────────────────── packages ─────────────────────────────────────────
+\usepackage[a4paper, margin=1in]{geometry}
+\usepackage{amsmath, amssymb, amsthm, mathtools}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta, calc, fit, decorations.pathreplacing,
+                shapes.geometric}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{physics}
+\hypersetup{colorlinks=true, linkcolor=blue!50!black,
+            urlcolor=blue!50!black, citecolor=blue!50!black}
+
+% ───────────────────────── styles ───────────────────────────────────────────
+\definecolor{cVu}{HTML}{c8d9f0}      % unitary
+\definecolor{cNo}{HTML}{f7c8c8}      % noise
+\definecolor{cInv}{HTML}{c8eac8}     % inverse / mitigation
+\definecolor{cObs}{HTML}{f9e2a3}     % observable
+\definecolor{cBg}{HTML}{f5f5f5}      % background
+\definecolor{cAccent}{HTML}{1f4e79}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  backgroundcolor=\color{cBg},
+  rulecolor=\color{black!25},
+  framesep=4pt,
+  keywordstyle=\color{cAccent}\bfseries,
+  commentstyle=\color{green!40!black}\itshape,
+  stringstyle=\color{red!60!black},
+  showstringspaces=false,
+  language=Python,
+  xleftmargin=0.4em, xrightmargin=0.4em,
+}
+
+% ───────────────────────── tikz styles ──────────────────────────────────────
+\tikzset{
+  uni/.style ={draw, fill=cVu,  rounded corners=2pt, minimum height=8mm,
+               minimum width=10mm, font=\small},
+  noi/.style ={draw, fill=cNo,  rounded corners=2pt, minimum height=8mm,
+               minimum width=10mm, font=\small},
+  inv/.style ={draw, fill=cInv, rounded corners=2pt, minimum height=8mm,
+               minimum width=10mm, font=\small},
+  state/.style={draw, fill=cBg, rounded corners=2pt, minimum height=8mm,
+               minimum width=14mm, font=\small\itshape},
+  obs/.style ={draw, fill=cObs, rounded corners=2pt, minimum height=8mm,
+               minimum width=14mm, font=\small\itshape},
+  arr/.style ={->, >=Stealth, thick},
+  qcell/.style={draw, minimum width=8mm, minimum height=8mm,
+               anchor=center, font=\small},
+}
+
+% ───────────────────────── shortcuts ────────────────────────────────────────
+\newcommand{\vecop}{\operatorname{vec}}
+\newcommand{\Lambdainv}{\Lambda^{-1}}
+\newcommand{\rhonoisy}{\rho_\mathrm{noisy}}
+\newcommand{\rhoideal}{\rho_\mathrm{ideal}}
+\newcommand{\rhomit}{\rho_\mathrm{mitig}}
+\newcommand{\Mdag}{M^{\dagger}}
+
+% ───────────────────────── document ─────────────────────────────────────────
+\title{Tensor-Network TEM for Sparse Pauli–Lindblad Noise:\\
+       Implementation Report}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}\noindent
+This report documents the tensor-network (TN) implementation of Tensor
+Error Mitigation (TEM) for sparse Pauli–Lindblad (SPL) noise as found in
+\texttt{test\_tem\_mpo\_SPL\_TN.py}.  The pipeline keeps the entire
+quantum state as a phys-4 vec-MPS, applies circuit unitaries and noise
+channels as super-operators, and constructs the global TEM inversion
+map $M = N^{-1}$ as an iterative MPO sweep.  Two equivalent post-processing
+routes are implemented: a state-side route that produces a quasi-state
+$\rhomit$ and a Heisenberg-picture observable-side route that produces a
+back-propagated observable $B = \Mdag(A)$.  Both routes coincide
+numerically at DEPTH = 1 with the analytic per-Pauli formula, and they
+remain valid at DEPTH $>$ 1 where the analytic formula fails.  A worked
+example at DEPTH = 1 and DEPTH = 3 illustrates the light-cone spread
+of $B$ and the failure of the scalar mitigation factor beyond a single
+layer.
+\end{abstract}
+
+\tableofcontents
+
+% ============================================================================
+\section{Introduction and scope}
+% ============================================================================
+
+We consider a noisy quantum circuit consisting of $L$ alternating
+unitary layers $U_l$ and CPTP noise channels $\Lambda_l$.  The forward
+state is
+\begin{equation}
+  \rhonoisy \;=\;
+  \Lambda_L \circ V_L \circ \Lambda_{L-1} \circ V_{L-1} \circ \cdots \circ
+  \Lambda_1 \circ V_1\,(\rho_0),
+  \quad V_l(\rho) := U_l\rho U_l^{\dagger},
+  \quad \rho_0 = \ket{0}\!\bra{0}^{\otimes n}.
+  \label{eq:rho-noisy}
+\end{equation}
+The noiseless reference is $\rhoideal = V_L\circ\cdots\circ V_1(\rho_0)$.
+TEM constructs a {\em classical} linear map $M$ such that
+\begin{equation}
+  M(\rhonoisy) \;=\; \rhoideal,
+  \qquad
+  \langle A \rangle_\mathrm{ideal}
+  \;=\;
+  \Tr\!\bigl[A\,\rhoideal\bigr]
+  \;=\;
+  \Tr\!\bigl[A\,M(\rhonoisy)\bigr]
+  \;=\;
+  \Tr\!\bigl[\Mdag(A)\,\rhonoisy\bigr].
+  \label{eq:tem-master}
+\end{equation}
+The two right-hand sides give the same scalar but suggest different
+implementations: the first applies $M$ to the state and reads the
+observable on the result; the second applies the Heisenberg adjoint
+$\Mdag$ to the observable and reads $B := \Mdag(A)$ against the
+unmodified noisy state.  The first form is what a fully-classical TN
+simulator computes most cheaply; the second form is what a hardware
+device equipped with a shadow estimator uses, because hardware can only
+sample from the physical $\rhonoisy$ and not from the unphysical
+quasi-state $\rhomit := M(\rhonoisy)$.
+
+In this report we describe both forms as implemented in the file.  We
+focus throughout on SPL noise, in which case the $\Lambda_l$ are
+products of mutually-commuting two-Kraus channels with very compact
+matrix-product representations.
+
+The driving toy example is a circuit of one or more
+\texttt{(RY-layer + CZ-chain)} layers on $n$ qubits, with the SPL noise
+applied after every layer; the observable is $H = X_0 X_1 + Z_0 Z_1$.
+
+% ============================================================================
+\section{Theoretical background}
+\label{sec:theory}
+% ============================================================================
+
+% ----------------------------------------------------------------------------
+\subsection{Liouville (vec) representation}
+% ----------------------------------------------------------------------------
+
+We stack rows: $\vecop(M)[2r + c] = M[r, c]$ on each qubit, giving
+$\vecop(\rho) \in \mathbb{C}^{4^n}$.  Linear maps on operators
+(super-operators) become $4^n \times 4^n$ matrices.  Unitary
+super-operators are
+\begin{equation}
+  V_l(\rho) = U_l\rho U_l^\dagger \;\Longrightarrow\;
+  \vecop(V_l(\rho)) = (U_l \otimes U_l^*)\,\vecop(\rho)
+  \;\;\;\;\text{(single-site)}.
+  \label{eq:vu-1q}
+\end{equation}
+For two-site gates, the qubit/Liouville axis ordering matters: the
+function \texttt{gate\_super\_2q} in the script builds the
+$(4,4,4,4)$ tensor in the per-site convention required by quimb's
+\texttt{MPS.gate\_}.
+
+\paragraph{Trace pairing.}
+The trace of a product factors through vec-space as
+\begin{equation}
+  \Tr\!\bigl[A B\bigr]
+  \;=\;
+  \sum_{r,c} A[r,c]\,B[c,r]
+  \;=\;
+  \sum_{\alpha} \vecop(A^T)[\alpha]\,\vecop(B)[\alpha],
+  \label{eq:trace-pair}
+\end{equation}
+with the per-qubit transpose acting as the index permutation
+$\alpha \in \{0,1,2,3\} \mapsto \{0,2,1,3\}$.  The script's
+\texttt{reduced\_rho} performs the partial trace by gluing
+$\vecop(I) = (1,0,0,1)$ onto the physical legs of every qubit
+\emph{outside} the support and then reshaping the residual phys-4
+tensor back to a $(2^k, 2^k)$ density matrix.
+
+% ----------------------------------------------------------------------------
+\subsection{Sparse Pauli–Lindblad noise}
+% ----------------------------------------------------------------------------
+
+The noise $\Lambda_l$ is a sum of mutually-commuting Lindblad generators,
+\begin{equation}
+  \mathcal{L}_l \;=\;
+  \sum_k \lambda_{l,k}\bigl(P_{l,k}\,\cdot\,P_{l,k} - \cdot\bigr),
+  \qquad
+  \Lambda_l \;=\; e^{\mathcal{L}_l}
+  \;=\;
+  \prod_k \Lambda_{l,k},
+  \label{eq:spl-channel}
+\end{equation}
+where each $\Lambda_{l,k}$ is the Pauli channel
+\begin{equation}
+  \Lambda_{l,k}(\rho) \;=\; w_{l,k}\rho + (1-w_{l,k})P_{l,k}\rho P_{l,k},
+  \qquad
+  w_{l,k} \;=\; \tfrac{1}{2}\bigl(1+e^{-2\lambda_{l,k}}\bigr).
+  \label{eq:two-kraus}
+\end{equation}
+In the Pauli-transfer-matrix (PTM) basis $\Lambda_{l,k}$ is diagonal:
+the eigenvalue on a Pauli string $A$ is $e^{-2\lambda_{l,k}}$ if $A$
+anticommutes with $P_{l,k}$, and $1$ otherwise.
+
+\paragraph{MPO structure.}
+Because $P_{l,k}$ is a tensor product $\bigotimes_q P^{(q)}_{l,k}$ of
+local Paulis on the support of generator $k$, $\Lambda_{l,k}$ admits a
+bond-$\le 2$ matrix-product operator (MPO) in vec-space.  For weight-1
+generators (single-qubit support) the MPO has bond $1$ everywhere.  For
+weight-2 generators (two-qubit support) the MPO has bond $1$ outside
+the support and bond $2$ across the support, via the rank-2 split
+\begin{equation}
+  \Lambda_{l,k} \;=\;
+  w(I_{\rm sup}\otimes I_{\rm sup})
+  + (1-w)(P_a^{*}\otimes P_a)\otimes(P_b^{*}\otimes P_b)
+  \;=\;
+  \sum_{\alpha\in\{0,1\}} A_\alpha \otimes B_\alpha,
+  \label{eq:weight2-mpo}
+\end{equation}
+with $A_0 = \sqrt{w}\,I_{\rm sup}$, $A_1 = \sqrt{1-w}\,P_{a,\rm sup}$
+(and similarly for $B$).  This is what \texttt{build\_generator\_mpo}
+constructs.
+
+\paragraph{Inverse channel.}
+Because the generators commute, the inverse channel factorises in the
+same way and each per-generator inverse is again a two-Kraus channel
+of the form (\ref{eq:two-kraus}) with
+\begin{equation}
+  w_{l,k}^\mathrm{inv} \;=\; \tfrac{1}{2}\bigl(1 + e^{+2\lambda_{l,k}}\bigr)
+                     \;=\; \tfrac{1}{2}\bigl(1 + 1/\mathrm{eig}_{l,k}\bigr),
+  \label{eq:winv}
+\end{equation}
+which is greater than $1$.  The corresponding $1-w^\mathrm{inv} < 0$
+makes the rank-2 split (\ref{eq:weight2-mpo}) carry an imaginary square
+root; numerically this is harmless because the script works in
+\texttt{complex128}.
+
+% ----------------------------------------------------------------------------
+\subsection{The TEM mitigation map $M$}
+% ----------------------------------------------------------------------------
+
+From (\ref{eq:rho-noisy}) one verifies that the inverse channel
+$M = N^{-1}$ satisfies the recursion
+\begin{equation}
+  M_l \;=\; V_l \circ M_{l-1} \circ V_l^{-1} \circ \Lambdainv_l,
+  \qquad
+  M_1 \;=\; \Lambdainv_1,
+  \qquad
+  M \;=\; M_L.
+  \label{eq:M-recursion}
+\end{equation}
+Equivalently, $M$ is the noiseless-circuit super-operator pre-composed
+with the inverse-noisy-circuit super-operator,
+\begin{equation}
+  M \;=\;
+  \underbrace{(V_L \circ \cdots \circ V_1)}_{\text{noiseless forward}}
+  \circ
+  \underbrace{(V_1^{-1} \Lambdainv_1 V_2^{-1} \Lambdainv_2 \cdots V_L^{-1} \Lambdainv_L)}_{\text{inverse noisy circuit}},
+  \label{eq:M-product}
+\end{equation}
+in which the innermost pair $V_1 V_1^{-1} = \mathrm{id}$ cancels and the
+next layer $V_2 \circ \Lambdainv_1 \circ V_2^{-1}$ is the {\em twirled}
+noise inverse — close to the identity when the noise is weak.  This
+``inner-out'' contraction order is the one used in the original TEM
+paper~\cite{filippov2023scalable} and is preserved by our
+implementation.
+
+\paragraph{Heisenberg picture.}
+For SPL the per-generator $\Lambda_{l,k}$ is self-adjoint as a
+super-operator ($P^{*}\otimes P$ is Hermitian when $P$ is), so
+$\Lambda_l^\dagger = \Lambda_l$ and $\Lambdainv_l{}^{\dagger} = \Lambdainv_l$.
+For unitary super-operators $V_l^{\dagger} = V_l^{-1}$.  The adjoint
+recursion is therefore
+\begin{equation}
+  M_l^{\dagger} \;=\; \Lambdainv_l \circ V_l \circ M_{l-1}^{\dagger} \circ V_l^{-1},
+  \qquad
+  M_1^{\dagger} \;=\; \Lambdainv_1.
+  \label{eq:Mdag-recursion}
+\end{equation}
+
+% ============================================================================
+\section{Forward simulation pipeline}
+\label{sec:forward}
+% ============================================================================
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+  \node[state] (rho0) {$\rho_0 = |0\rangle\!\langle 0|^{\otimes n}$};
+  \node[uni, right=8mm of rho0]      (V1)   {$V_1$};
+  \node[noi, right=4mm of V1]        (L1)   {$\Lambda_1$};
+  \node[uni, right=4mm of L1]        (V2)   {$V_2$};
+  \node[noi, right=4mm of V2]        (L2)   {$\Lambda_2$};
+  \node[right=4mm of L2]             (dots) {$\cdots$};
+  \node[uni, right=4mm of dots]      (VL)   {$V_L$};
+  \node[noi, right=4mm of VL]        (LL)   {$\Lambda_L$};
+  \node[state, right=8mm of LL]      (rhon) {$\rhonoisy$};
+  \draw[arr] (rho0) -- (V1);
+  \draw[arr] (V1) -- (L1);
+  \draw[arr] (L1) -- (V2);
+  \draw[arr] (V2) -- (L2);
+  \draw[arr] (L2) -- (dots);
+  \draw[arr] (dots) -- (VL);
+  \draw[arr] (VL) -- (LL);
+  \draw[arr] (LL) -- (rhon);
+\end{tikzpicture}
+\caption{The forward noisy circuit (\ref{eq:rho-noisy}) applied as a
+sequence of vec-space super-operators on a phys-4 MPS.  Blue blocks
+are unitary layers $V_l$, red blocks are SPL noise layers
+$\Lambda_l$.  The state is compressed back to a bounded bond
+($\mathtt{COMPRESS\_BOND}$) after each block.}
+\label{fig:forward}
+\end{figure}
+
+% ----------------------------------------------------------------------------
+\subsection{Initial state and unitary super-operators}
+% ----------------------------------------------------------------------------
+
+The initial state is $\vecop(\rho_0) = \vecop(|0\rangle\!\langle 0|^{\otimes n})$,
+built as a phys-4 product MPS with each site equal to $(1,0,0,0)$
+(\texttt{vec\_zero\_state\_mps}).
+
+A single-qubit unitary super-operator is
+$\vecop(U\rho U^\dagger) = (U\otimes U^*)\,\vecop(\rho)$, implemented
+by \texttt{gate\_super\_1q(U) = np.kron(U, U.conj())} and applied to a
+single phys leg via quimb's \texttt{gate\_(\dots, contract=True)}.
+Two-qubit gates need the per-site Liouville convention rather than the
+naive Kronecker form; \texttt{gate\_super\_2q} builds the
+$(4,4,4,4)$ tensor by an einsum that groups the row/column bits per
+qubit (and then per Liouville axis), avoiding the qubit-grouping
+mismatch between $\mathtt{kron}(U^*,U)$ and the MPS phys-leg ordering.
+
+The CZ chain in each layer is applied as a sequence of two-site gates
+with ``split + truncate'' contraction, so each application produces a
+locally compressed MPS.
+
+% ----------------------------------------------------------------------------
+\subsection{SPL noise as bond-$\le 2$ MPOs}
+% ----------------------------------------------------------------------------
+
+\texttt{build\_generator\_mpo(g, n, w\_override=None)} produces
+$\Lambda_{l,k}$ as a phys-4 MPO with the bond structure described in
+section~\ref{sec:theory}: bond $1$ outside the support, bond $\le 2$
+across the support.  The optional \texttt{w\_override} argument lets the
+inverse channel reuse the same code:
+\texttt{build\_inverse\_generator\_mpo(g, n)} simply calls the forward
+builder with $w_\mathrm{inv}$ from (\ref{eq:winv}).  The square roots in
+the rank-2 split are taken in $\mathbb{C}$ to handle $w_\mathrm{inv}>1$.
+
+% ----------------------------------------------------------------------------
+\subsection{Per-layer driver}
+% ----------------------------------------------------------------------------
+
+\texttt{apply\_unitary\_layer\_forward} and \texttt{apply\_noise\_sweep}
+encapsulate the two halves of one layer.  \texttt{apply\_layer} composes
+them; \texttt{run\_per\_layer\_pipeline} is the top-level driver that
+applies $L$ such blocks to $\vecop(\rho_0)$ and returns
+$\vecop(\rhonoisy)$ together with the list of per-layer angles
+(\texttt{angles\_per\_layer}).  The same routine is used both for the
+ideal state ($\mathtt{gens=[]}$) and for the noisy state
+($\mathtt{gens=generators}$).
+
+\begin{lstlisting}
+vec_ideal, _              = run_per_layer_pipeline(NQUBITS, DEPTH, [],
+                                                   COMPRESS_BOND, seed=SEED)
+vec_noisy, angles_per_layer = run_per_layer_pipeline(NQUBITS, DEPTH, generators,
+                                                   COMPRESS_BOND, seed=SEED)
+\end{lstlisting}
+
+The expectation $\langle A\rangle$ on either state is read off through
+\texttt{reduced\_rho} on the observable's support
+$\mathtt{OBS\_SUPPORT}$ — a partial-trace TN contraction.
+
+% ============================================================================
+\section{State-side mitigation}
+\label{sec:state-side}
+% ============================================================================
+
+% ----------------------------------------------------------------------------
+\subsection{Iterative construction of $M$}
+% ----------------------------------------------------------------------------
+
+Equation (\ref{eq:M-product}) tells us how $M$ acts on $\vecop(\rhonoisy)$:
+apply each factor right-to-left, with periodic compression to bound the
+bond.  Because the inner $V_1 V_1^{-1}$ cancels analytically, the
+implementation skips it and we have, for $L \ge 2$,
+\begin{equation}
+  M(\rhonoisy)
+  \;=\;
+  \underbrace{V_L \cdots V_2}_{\substack{\text{noiseless\,(without }V_1\text{)}}}
+  \circ
+  \underbrace{\Lambdainv_1 V_2^{-1} \Lambdainv_2 \cdots V_L^{-1} \Lambdainv_L}_{\text{inverse noisy}}
+  (\rhonoisy).
+  \label{eq:M-applied}
+\end{equation}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[node distance=4.5mm]
+  \node[state]                     (rhon) {$\rhonoisy$};
+  \node[inv,    right=of rhon]     (LLi)  {$\Lambdainv_L$};
+  \node[uni,    right=of LLi]      (VLi)  {$V_L^{-1}$};
+  \node[right=of VLi]              (d1)   {$\cdots$};
+  \node[inv,    right=of d1]       (L2i)  {$\Lambdainv_2$};
+  \node[uni,    right=of L2i]      (V2i)  {$V_2^{-1}$};
+  \node[inv,    right=of V2i]      (L1i)  {$\Lambdainv_1$};
+  \node[uni,    below=10mm of L1i] (V2)   {$V_2$};
+  \node[uni,    left=of V2]        (V3)   {$V_3$};
+  \node[left=of V3]                (d2)   {$\cdots$};
+  \node[uni,    left=of d2]        (VL)   {$V_L$};
+  \node[state,  left=of VL]        (rhom) {$\rhomit$};
+  \draw[arr] (rhon) -- (LLi);
+  \draw[arr] (LLi) -- (VLi);
+  \draw[arr] (VLi) -- (d1);
+  \draw[arr] (d1) -- (L2i);
+  \draw[arr] (L2i) -- (V2i);
+  \draw[arr] (V2i) -- (L1i);
+  \draw[arr] (L1i) -- (V2);
+  \draw[arr] (V2) -- (V3);
+  \draw[arr] (V3) -- (d2);
+  \draw[arr] (d2) -- (VL);
+  \draw[arr] (VL) -- (rhom);
+\end{tikzpicture}
+\caption{Action of $M$ on $\vecop(\rhonoisy)$ as implemented by
+\texttt{mitigate\_state}.  The top row is the inverse noisy circuit;
+the bottom row is the noiseless forward circuit (with $V_1$
+cancelled).  Each block is a super-operator MPO; periodic compression
+keeps the bond bounded by $\mathtt{COMPRESS\_BOND}$.}
+\label{fig:M}
+\end{figure}
+
+% ----------------------------------------------------------------------------
+\subsection{Implementation}
+% ----------------------------------------------------------------------------
+
+\begin{lstlisting}
+def mitigate_state(vec_noisy, n, depth, angles_per_layer, gens,
+                   max_bond, cutoff=1e-12):
+    state = vec_noisy.copy()
+    # Phase 1: inverse noisy circuit, layer L .. 2
+    for l in range(depth - 1, 0, -1):
+        state = apply_noise_sweep(state, gens, n, max_bond, cutoff,
+                                  inverse=True)
+        state = apply_unitary_layer_inverse(state, n, angles_per_layer[l],
+                                            max_bond, cutoff)
+    # M_1 = Lambda_1^{-1}
+    state = apply_noise_sweep(state, gens, n, max_bond, cutoff, inverse=True)
+    # Phase 2: noiseless forward circuit, layer 2 .. L (V_1 cancelled)
+    for l in range(1, depth):
+        state = apply_unitary_layer_forward(state, n, angles_per_layer[l],
+                                            max_bond, cutoff)
+    return state
+\end{lstlisting}
+
+The mitigated expectation value is read from the partial trace,
+\begin{equation}
+  \langle A\rangle_\mathrm{ideal}^\mathrm{state-side}
+  \;=\;
+  \Tr\!\bigl[A\,\rhomit\bigr],
+  \qquad
+  \rhomit = M(\rhonoisy),
+\end{equation}
+implemented as
+\texttt{exp\_mitig = Tr[XX\_obs @ reduced\_rho(vec\_mitig, OBS\_SUPPORT, n)] + \dots}.
+
+\paragraph{Inner-out interpretation.}
+Reading (\ref{eq:M-product}) outward from the centre, the factor at
+``radius'' $r$ is the layer-$r$ noise inverse twirled by the unitaries
+of layers $r+1,\ldots,L$.  When the noise is weak, every twirled factor
+is close to the identity, so each compression step acts on a small
+perturbation around an isometric state — numerically benign by the same
+argument that makes the original TEM construction stable.
+
+% ============================================================================
+\section{Observable-side mitigation}
+\label{sec:obs-side}
+% ============================================================================
+
+% ----------------------------------------------------------------------------
+\subsection{$\Mdag$ and the dual factor sequence}
+% ----------------------------------------------------------------------------
+
+Unrolling the adjoint recursion (\ref{eq:Mdag-recursion}) gives, for
+$L \ge 2$,
+\begin{equation}
+  \Mdag(A) \;=\;
+  \Lambdainv_L\, V_L\,
+  \Lambdainv_{L-1}\, V_{L-1}\, \cdots\,
+  V_2\, \Lambdainv_1\,
+  \underbrace{V_2^{-1}\, V_3^{-1}\,\cdots\,V_L^{-1}}_{\text{peel all unitaries}}
+  \,(A).
+  \label{eq:Mdag-applied}
+\end{equation}
+This is the {\em dual} of (\ref{eq:M-applied}) — the same factor types
+in reverse order.  Acting right-to-left on $\vecop(A)$, the algorithm is
+\begin{enumerate}\itemsep0pt
+\item peel all unitaries: apply $V_L^{-1}, V_{L-1}^{-1}, \ldots, V_2^{-1}$;
+\item apply $\Lambdainv_1$;
+\item alternate forward unitary and noise inverse:
+      $V_2, \Lambdainv_2, V_3, \Lambdainv_3, \ldots, V_L, \Lambdainv_L$.
+\end{enumerate}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[node distance=4.5mm]
+  \node[obs]                       (A)    {$A$};
+  \node[uni, right=of A]           (VLi)  {$V_L^{-1}$};
+  \node[right=of VLi]              (d1)   {$\cdots$};
+  \node[uni, right=of d1]          (V2i)  {$V_2^{-1}$};
+  \node[inv, right=of V2i]         (L1i)  {$\Lambdainv_1$};
+  \node[uni, below=10mm of L1i]    (V2)   {$V_2$};
+  \node[inv, left=of V2]           (L2i)  {$\Lambdainv_2$};
+  \node[left=of L2i]               (d2)   {$\cdots$};
+  \node[uni, left=of d2]           (VL)   {$V_L$};
+  \node[inv, left=of VL]           (LLi2) {$\Lambdainv_L$};
+  \node[obs, left=of LLi2]         (B)    {$B = \Mdag(A)$};
+  \draw[arr] (A) -- (VLi);
+  \draw[arr] (VLi) -- (d1);
+  \draw[arr] (d1) -- (V2i);
+  \draw[arr] (V2i) -- (L1i);
+  \draw[arr] (L1i) -- (V2);
+  \draw[arr] (V2) -- (L2i);
+  \draw[arr] (L2i) -- (d2);
+  \draw[arr] (d2) -- (VL);
+  \draw[arr] (VL) -- (LLi2);
+  \draw[arr] (LLi2) -- (B);
+\end{tikzpicture}
+\caption{Action of $\Mdag$ on $\vecop(A)$ as implemented by
+\texttt{apply\_M\_dagger}.  The same factor pool as
+Fig.~\ref{fig:M}, in dual order, applied to a phys-4 MPS holding
+$\vecop(A)$.}
+\label{fig:Mdag}
+\end{figure}
+
+% ----------------------------------------------------------------------------
+\subsection{$\vecop(A)$ as a phys-4 MPS}
+% ----------------------------------------------------------------------------
+
+For an observable $A = \sum_i c_i P_i$ with $P_i$ Pauli strings, the
+vec representation is built siteby site using the per-qubit Pauli vec
+\begin{equation}
+  \vecop(I) = (1,0,0,1),\;
+  \vecop(X) = (0,1,1,0),\;
+  \vecop(Y) = (0,-i,i,0),\;
+  \vecop(Z) = (1,0,0,-1).
+\end{equation}
+\texttt{vec\_observable\_mps(pauli\_terms, n)} packs each term as a
+diagonal entry of a per-site $(k,k,4)$ tensor (with $k$ = number of
+terms) and returns a phys-4 MPS with bond $k$.  For
+$A = X_0 X_1 + Z_0 Z_1$ on $n = 10$ qubits, the input bond is $2$.
+
+% ----------------------------------------------------------------------------
+\subsection{Implementation}
+% ----------------------------------------------------------------------------
+
+\begin{lstlisting}
+def apply_M_dagger(vec_obs, n, depth, angles_per_layer, gens,
+                   max_bond, cutoff=1e-12):
+    state = vec_obs.copy()
+    # Phase 1: peel unitaries, V_L^{-1} ... V_2^{-1}
+    for l in range(depth - 1, 0, -1):
+        state = apply_unitary_layer_inverse(state, n, angles_per_layer[l],
+                                            max_bond, cutoff)
+    # Lambda_1^{-1}
+    state = apply_noise_sweep(state, gens, n, max_bond, cutoff, inverse=True)
+    # Phase 2: alternate V_l forward, Lambda_l^{-1} for l = 2..L
+    for l in range(1, depth):
+        state = apply_unitary_layer_forward(state, n, angles_per_layer[l],
+                                            max_bond, cutoff)
+        state = apply_noise_sweep(state, gens, n, max_bond, cutoff, inverse=True)
+    return state
+\end{lstlisting}
+
+The mitigated expectation is then
+\begin{equation}
+  \langle A\rangle_\mathrm{ideal}^\mathrm{obs-side}
+  \;=\;
+  \Tr\!\bigl[B\,\rhonoisy\bigr],
+  \qquad
+  B = \Mdag(A).
+\end{equation}
+For $n = 10$ the script computes this contraction densely
+($2^n \times 2^n = 1024\times 1024$) via \texttt{reduced\_rho} on the
+full system, but the result is identical (modulo bond truncation in
+$B$) to the state-side value — see section~\ref{sec:examples}.
+
+% ----------------------------------------------------------------------------
+\subsection{Light-cone spreading of $B$}
+% ----------------------------------------------------------------------------
+
+At depth $L = 1$, $B = \Lambdainv_1(A)$.  For SPL this acts diagonally
+in the Pauli basis: $B = (1/\mathrm{eig}_{XX})\,XX + (1/\mathrm{eig}_{ZZ})\,ZZ$,
+with the same support as $A$.
+
+At depth $L > 1$, the dual factor sequence (\ref{eq:Mdag-applied})
+sandwiches each $\Lambdainv_l$ between forward and inverse circuit
+unitaries, and the unitaries spread the support of $A$ outward through
+their light cone.  For our circuit (a CZ chain), each layer can extend
+the support of $B$ by one qubit in each direction.  With $A$ initially
+on $\{0, 1\}$ this gives
+\begin{equation}
+  \mathrm{supp}(B)_{\mathrm{DEPTH}=L} \;\subseteq\; \{0, 1, \ldots, L\}.
+  \label{eq:lightcone}
+\end{equation}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[node distance=0mm]
+  \foreach \q in {0,...,9}
+    \node[font=\small\bfseries] at (\q*0.85, 0.65) {$q_{\q}$};
+  \foreach \L [count=\i] in {1, 2, 3, 4, 5} {
+    \node[font=\small\bfseries] at (-1.6, -\i*0.85+0.85)
+        {DEPTH = \L};
+    % light-cone (inside) cells
+    \foreach \q in {0,...,\L} {
+      \fill[cInv] (\q*0.85-0.4, -\i*0.85+0.45)
+                  rectangle (\q*0.85+0.4, -\i*0.85+1.25);
+    }
+    % outside cells
+    \pgfmathtruncatemacro{\Lp}{\L+1}
+    \foreach \q in {\Lp,...,9} {
+      \fill[cBg] (\q*0.85-0.4, -\i*0.85+0.45)
+                 rectangle (\q*0.85+0.4, -\i*0.85+1.25);
+    }
+    % outlines
+    \foreach \q in {0,...,9} {
+      \draw (\q*0.85-0.4, -\i*0.85+0.45)
+            rectangle (\q*0.85+0.4, -\i*0.85+1.25);
+    }
+  }
+\end{tikzpicture}
+\caption{Light cone of the back-propagated observable $B = \Mdag(A)$
+for our circuit (RY layer + nearest-neighbor CZ chain), starting from
+$A = X_0 X_1 + Z_0 Z_1$.  Green cells are qubits in $\mathrm{supp}(B)$;
+gray cells are outside the support.  The bond of the
+$\vecop(B)$ MPS grows from $2$ at depth $1$ to $4$ at depth $2$,
+$6$ at depth $3$.}
+\label{fig:lightcone}
+\end{figure}
+
+% ============================================================================
+\section{Numerical examples}
+\label{sec:examples}
+% ============================================================================
+
+\noindent
+The reference circuit has $n = 10$ qubits and the SPL noise model
+described in the script: weight-1 generators
+$\{X_q, Y_q, Z_q\}$ on every qubit (base rates
+$0.015,\,0.015,\,0.020$ with $\pm 30\%$ jitter) and weight-2 generators
+$Z_q Z_{q+1}$ on every edge (base rate $0.025$).  The observable is
+$H = X_0 X_1 + Z_0 Z_1$.
+
+% ----------------------------------------------------------------------------
+\subsection{DEPTH = 1: scalar mitigation}
+% ----------------------------------------------------------------------------
+
+At depth $1$ there is a single noise channel $\Lambda_1$ acting after a
+single unitary $V_1$.  The Heisenberg adjoint is just
+$\Mdag = \Lambdainv_1$, so $B = \Mdag(A)$ is a scalar rescaling of each
+Pauli term in $A$:
+\begin{equation}
+  B \;=\; \frac{1}{\mathrm{eig}(\Lambda_1, X_0X_1)}\,X_0X_1
+        + \frac{1}{\mathrm{eig}(\Lambda_1, Z_0Z_1)}\,Z_0Z_1,
+\end{equation}
+supported on the same two qubits as $A$.  Numerically:
+
+\begin{center}\small
+\begin{tabular}{lrr}
+\toprule
+quantity                                        & value         & bias \\
+\midrule
+$\langle H\rangle_\mathrm{ideal}$               & $-0.139030$   &        \\
+$\langle H\rangle_\mathrm{noisy}$               & $-0.123299$   & $+0.016$ \\
+$\langle H\rangle^\mathrm{state-side}$          & $-0.139030$   & $-2{\times}10^{-14}$ \\
+$\langle H\rangle^\mathrm{obs-side}$            & $-0.139030$   & $-3{\times}10^{-14}$ \\
+shadow + per-Pauli $1/\mathrm{eig}$, $S=2{\times}10^{4}$
+                                                & $-0.135 \pm 0.04$ & $+0.005 \pm 0.04$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The two TN-exact mitigation values agree with each other (and with the
+ideal expectation) to machine precision.  The shadow estimator with the
+analytic $1/\mathrm{eig}$ rescaling is unbiased in the limit of many
+shots — at $S = 2{\times}10^4$ shots the residual bias is consistent
+with the standard error.
+
+% ----------------------------------------------------------------------------
+\subsection{DEPTH = 3: non-trivial mitigation}
+% ----------------------------------------------------------------------------
+
+At depth $3$ the same SPL noise is reapplied after each
+\texttt{(RY-layer + CZ-chain)} block.  The light cone of $B$ now
+contains qubits $\{0, 1, 2, 3\}$, the bond of $\vecop(B)$ rises to
+$6$ (Fig.~\ref{fig:lightcone}), and the per-Pauli scalar formula no
+longer reproduces $\langle A\rangle_\mathrm{ideal}$ because the
+unitaries between noise layers mix Paulis that the scalar formula
+treats independently.  With \texttt{COMPRESS\_BOND}~$=64$ for the
+mitigation sweep:
+
+\begin{center}\small
+\begin{tabular}{lrr}
+\toprule
+quantity                                        & value         & bias  \\
+\midrule
+$\langle H\rangle_\mathrm{ideal}$               & $+0.008936$   &        \\
+$\langle H\rangle_\mathrm{noisy}$               & $+0.037291$   & $+0.028$ \\
+$\langle H\rangle^\mathrm{state-side}$          & $+0.008936$   & $+2{\times}10^{-8}$ \\
+$\langle H\rangle^\mathrm{obs-side}$            & $+0.008937$   & $+1{\times}10^{-6}$ \\
+naive scalar $1/\mathrm{eig}$ (depth-1 formula) & $+0.033$ approx.   & $+0.024$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The two TN-exact mitigations again agree, this time at the
+$10^{-6}$ level (residual is MPO truncation error in computing $B$).
+Both reproduce $\langle H\rangle_\mathrm{ideal}$.  The naive
+depth-$1$ shadow formula \emph{does not}: applying the per-Pauli
+$1/\mathrm{eig}_l$ for the {\em terminal} noise layer alone gives a
+bias of order $10^{-2}$ — comparable to the unmitigated bias and
+clearly incorrect.
+
+% ----------------------------------------------------------------------------
+\subsection{Comparison and remarks}
+% ----------------------------------------------------------------------------
+
+\paragraph{Where the depths differ.}
+At DEPTH $= 1$ the entire mitigation reduces to a multiplicative
+constant per Pauli term of $A$, because the back-propagation through
+$V_l^{-1}\circ V_l = \mathrm{id}$ cancels and only $\Lambdainv_1$
+remains.  At DEPTH $= 3$ the unitary sandwiches $V_l^{-1}\Lambdainv_{l-1}V_l$
+do not cancel — in particular $\Lambdainv_{l-1}$ now acts on a
+twirled, partially-non-Pauli operator and produces an
+exponentially-larger Pauli sum which spreads through the CZ chain.  The
+TN approach handles this transparently because $B$ remains a phys-4 MPS
+with bounded bond throughout; the analytic per-Pauli formula does not.
+
+\paragraph{Cost.}
+The dominant cost is the bond growth of $\vecop(\rho)$ during forward
+simulation and of $\vecop(B)$ during $\Mdag$.  For our circuit the
+ideal vec-MPS has bond $4$ at depth $1$ and saturates at
+$\mathtt{COMPRESS\_BOND}$ at depths $\ge 3$; the $\vecop(B)$ MPS
+follows the light cone with a much smaller bond ($2,4,6$ for
+$L = 1,2,3$).
+
+\paragraph{Truncation indicators.}
+The traces $\Tr[\rhomit]$ and $\Tr[\rho_\mathrm{ideal}]$ should be
+$1.0$; they deviate when \texttt{COMPRESS\_BOND} is too small.  The
+state-vs.-observable cross-check $|{\rm exp\_mitig} - {\rm exp\_obs\_side}|$
+is a second indicator that responds to MPO truncation in computing
+either $\rhomit$ or $B$.
+
+% ============================================================================
+\section{What is missing}
+\label{sec:missing}
+% ============================================================================
+
+The current implementation is feature-complete for the
+\emph{classical} TEM evaluation at any circuit depth: both the
+state-side and observable-side maps are implemented and cross-checked.
+Several pieces remain before this becomes a hardware-realistic shadow
++ TEM pipeline:
+
+\begin{itemize}
+\item {\bf Shadow estimator at DEPTH $>$ 1.}  The script's existing
+      shadow estimator (\texttt{mit\_terms}) only handles the depth-1
+      scalar $B$.  At higher depth one must extract the Pauli
+      decomposition of $B$ on its light-cone support, sample SIC outcomes
+      on those qubits, and evaluate every Pauli term in $B$ against
+      the dual-frame estimator.
+
+\item {\bf Pauli decomposition of $\vecop(B)$.}  The light-cone
+      restriction of $B$ is a dense
+      $2^{|\mathrm{supp}|}\times 2^{|\mathrm{supp}|}$ matrix.  Decomposing
+      it into Paulis is straightforward in dense form for small
+      light cones; for larger ones an MPO-style Pauli-basis change of
+      $\vecop(B)$ would keep the cost polynomial.
+
+\item {\bf TN inner product instead of dense.}  Currently
+      $\Tr[B\,\rhonoisy]$ is computed by materialising both
+      $2^n\times 2^n$ matrices.  For $n \gtrsim 14$ this becomes
+      prohibitive.  The right replacement is a per-leg row/column
+      swap on $\vecop(B)$ (the permutation $[0,2,1,3]$ in the phys-4
+      basis) followed by a {\em no-conjugation} MPS-MPS contraction
+      with $\vecop(\rhonoisy)$.
+
+\item {\bf Layer-dependent noise.}  The current code reuses the same
+      generator list every layer.  Replacing
+      \texttt{gens} with \texttt{gens\_per\_layer[l]} in
+      \texttt{mitigate\_state}, \texttt{apply\_M\_dagger}, and
+      \texttt{run\_per\_layer\_pipeline} is a one-liner per call site
+      and would let us exercise non-stationary noise models.
+
+\item {\bf Variance and overhead diagnostics.}  At DEPTH > 1 the shadow
+      estimator's variance scales as
+      $\sum_P |c_P|^2 \cdot 3^{|\mathrm{supp}(P)|}$ over the Pauli
+      decomposition of $B$; reporting this number alongside the
+      mitigated mean would make the sampling-overhead trade-off
+      explicit.
+\end{itemize}
+
+% ============================================================================
+\begin{thebibliography}{9}
+\bibitem{filippov2023scalable}
+S.~Filippov, M.~Leahy, M.~Rossi, and G.~Garc\'ia-P\'erez,
+\emph{Scalable tensor-network error mitigation for near-term quantum
+computing}, arXiv:2307.11740 (2023).
+\end{thebibliography}
+
+\end{document}
