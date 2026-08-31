@@ -78,12 +78,14 @@ quimb 1.13.0 · qibo 0.3.2 · qibotn 0.0.7 · jax 0.10.0
 
 ## Docs
 
-`reports_slides/` — LaTeX sources and compiled PDFs:
+`reports-slides/` — LaTeX sources and compiled PDFs:
 
 - `tem_implementation_report.tex` — full walkthrough of the TN pipeline
 - `tem_tutorial_slides.tex` — tutorial deck
 - `spl_tem_TN_noise.tex` — SPL-as-MPO implementation note
 - `tem_pipeline_report.tex` — pipeline overview
+- `make_tem_pipeline_doc.py` — builds `tem_pipeline_doc.pdf` with matplotlib
+  (no LaTeX needed)
 
 > **Note:** these predate the June 2026 state of `test_tem_mpo_SPL_TN.py`.
 > Their "what is missing" lists name the TN inner product and the depth>1
