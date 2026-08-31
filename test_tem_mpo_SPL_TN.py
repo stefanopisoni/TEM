@@ -41,7 +41,8 @@ COMPRESS_BOND = 16          # max bond for vec(rho) MPS during MPO sweeps
 #               then apply it to vec(A).  Heavier per build, but the MPO is
 #               obs-agnostic and can be reused if you sweep many observables
 #               against the same circuit/noise.
-# Both routes feed the same per-shot sampler (`sample_xi`).
+# Both routes feed the same per-shot sampler (`sample_outcomes_tn` +
+# `eval_xi`).
 VEC_B_METHOD = "mpo"
 rng = np.random.default_rng(SEED)
 
@@ -99,33 +100,6 @@ def obs_to_pauli_strings(obs, n):
             s[q] = p
         out.append((c, "".join(s)))
     return out
-
-
-def _kron_paulis_on_support(term_dict, support):
-    """For a single term (as a {qubit: pauli} dict), build its 2^|support| x
-    2^|support| matrix restricted to `support` qubits (I outside the dict)."""
-    op = np.array([[1.0 + 0j]])
-    for q in support:
-        op = np.kron(op, PAULI[term_dict.get(q, "I")])
-    return op
-
-
-def obs_dense_on_support(obs, support):
-    """Dense (2^k, 2^k) matrix H|_support = sum_i c_i (P_i restricted to
-    `support`).  Caller is responsible for ensuring obs_support(obs) is a
-    subset of `support`."""
-    k = len(support)
-    H = np.zeros((2 ** k, 2 ** k), dtype=complex)
-    for c, term in obs:
-        H = H + c * _kron_paulis_on_support(dict(term), support)
-    return H
-
-
-def obs_terms_on_support(obs, support):
-    """List of (P_i|_support 2^k x 2^k matrix, c_i).  Used by
-    shadow_decomposed as `raw_terms`."""
-    return [(_kron_paulis_on_support(dict(term), support), c)
-            for c, term in obs]
 
 
 # ---------------------------------------------------------------------------
@@ -649,46 +623,8 @@ print(f"  Production sampler uses Method '{VEC_B_METHOD}' "
 
 
 # ---------------------------------------------------------------------------
-# 6. Partial trace via TN contraction with vec(I) on the complement of support
+# 6. Scalar extraction from a vec(rho) MPS by TN contraction
 # ---------------------------------------------------------------------------
-def reduced_rho(vec_mps, support, n):
-    """Partial trace of a vec(rho) MPS down to the qubits in `support`.
-
-    vec(I) = (1, 0, 0, 1) is contracted onto the physical leg of every site
-    NOT in `support`; the remaining legs are reordered so the output is the
-    reduced density matrix indexed in the order given by `support`.
-
-    Parameters
-    ----------
-    vec_mps : qtn.MatrixProductState
-        Phys-4 MPS holding vec(rho).
-    support : iterable of int
-        Ordered qubit indices to keep.  k = len(support).
-    n : int
-        Total number of qubits.
-
-    Returns
-    -------
-    np.ndarray of shape (2**k, 2**k)
-        rho_support with row index (a_0, ..., a_{k-1}) and column index
-        (b_0, ..., b_{k-1}) following the `support` ordering.
-    """
-    support = tuple(support)
-    k = len(support)
-    tn = vec_mps.copy()
-    vec_I = np.array([1.0, 0.0, 0.0, 1.0], dtype=complex)
-    for site in range(n):
-        if site not in support:
-            tn |= qtn.Tensor(vec_I, inds=[vec_mps.site_ind(site)])
-    out_inds = tuple(vec_mps.site_ind(s) for s in support)
-    res = (tn ^ all).transpose(*out_inds).data        # shape (4,) * k
-    # Each axis carries alpha_i = 2*a_i + b_i.  Split (4,)*k -> (2, 2)*k =
-    # (a_0, b_0, a_1, b_1, ...), then group rows (a's) before cols (b's).
-    rho_split = res.reshape((2,) * (2 * k))
-    perm = tuple(range(0, 2 * k, 2)) + tuple(range(1, 2 * k, 2))
-    return rho_split.transpose(perm).reshape(2 ** k, 2 ** k)
-
-
 def vec_identity_mps(n):
     """vec(I^{otimes n}) as a phys-4 product MPS (bond 1 everywhere).
 
@@ -734,10 +670,9 @@ OBS_SUPPORT = obs_support(OBSERVABLE)
 
 # Every exact reference value below is a TN contraction against the vec(rho)
 # MPS -- Tr[A rho] via expect_B_rho_tn -- so nothing of size 4^|support| is
-# built.  The previous route went reduced_rho(...) -> dense (2^k, 2^k) matrix,
-# which is exponential in the observable's support: fine for |supp| = 2, but
-# 4^10 entries for a global observable such as Z^{otimes 10}.  reduced_rho
-# itself is retained for the small-support dense cross-check further down.
+# built.  (The original route reduced rho to a dense 2^k x 2^k matrix on the
+# observable's support, which is fine for |supp| = 2 but needs 4^10 entries
+# for a global observable such as Z^{otimes 10}.)
 vec_I_mps   = vec_identity_mps(NQUBITS)
 vec_A_terms = [vec_observable_mps([(1.0, ps)], NQUBITS)
                for _, ps in OBS_PAULI_TERMS]     # bond-1 vec(P_i), coeff 1
@@ -808,56 +743,6 @@ sic_dirs = np.array([
 ])
 PI = np.array([(I2 + v[0] * X + v[1] * Y + v[2] * Z) / 4 for v in sic_dirs])
 DUAL = np.array([6 * Pk - I2 for Pk in PI])
-
-def sic_probs_on_support(rho_sup):
-    """Joint SIC outcome probabilities P(k_0,...,k_{|sup|-1}) from the
-    reduced density matrix on the observable's support.  Returns a real
-    (4,)^k probability tensor, normalised."""
-    k = int(np.log2(rho_sup.shape[0]))
-    probs = np.zeros((4,) * k)
-    for idx in np.ndindex(probs.shape):
-        PI_full = np.array([[1.0 + 0j]])
-        for ki in idx:
-            PI_full = np.kron(PI_full, PI[ki])
-        probs[idx] = np.trace(PI_full @ rho_sup).real
-    probs = np.clip(probs, 0.0, None)
-    return probs / probs.sum()
-
-
-def sample_outcomes_on_support(probs_table, n_shots, rng_):
-    """Sample n_shots joint SIC outcomes from a (4,)^k probability tensor.
-    Returns array of shape (n_shots, k) with values in {0,1,2,3}."""
-    k = probs_table.ndim
-    flat = rng_.choice(4 ** k, size=n_shots, p=probs_table.ravel())
-    out = np.empty((n_shots, k), dtype=np.int8)
-    rem = flat
-    for q in range(k - 1, -1, -1):
-        out[:, q] = rem % 4
-        rem //= 4
-    return out
-
-
-def shadow_decomposed(outcomes, dual, terms):
-    """Dual-frame shadow estimator on a support of size k = outcomes.shape[1].
-    Each row of `outcomes` is a tuple of SIC indices; `terms` is a list of
-    (P_i on support as a 2^k x 2^k matrix, coefficient c_i)."""
-    val = 0.0 + 0.0j
-    for ks in outcomes:
-        Dk = np.array([[1.0 + 0j]])
-        for ki in ks:
-            Dk = np.kron(Dk, dual[ki])
-        for op, f in terms:
-            val += f * np.trace(op @ Dk)
-    return (val / len(outcomes)).real
-
-
-# The raw (unmitigated) shadow arm used to live here, built on
-# reduced_rho -> sic_probs_on_support -> shadow_decomposed, all of which cost
-# 4^|support|.  It is now computed by the same polynomial TN sampler as the
-# mitigated arm, in section 7c below.  sic_probs_on_support,
-# sample_outcomes_on_support and shadow_decomposed above are retained for the
-# small-support dense cross-check that step (c) will gate.
-
 
 # ---------------------------------------------------------------------------
 # 7c. Paper-style per-shot TN shadow estimator (Appendix D 3 of 2307.11740)
@@ -997,11 +882,6 @@ def eval_xi(BT_dual, ks):
         M = BT_dual[q][ks[:, q]]                                # (S, l_q, r_q)
         xi_L = np.einsum('sl,slr->sr', xi_L, M)
     return xi_L.squeeze(axis=1).real
-
-
-def sample_xi(A_pi, R, BT_dual, n, n_shots, rng):
-    """Sample outcomes and evaluate ξ in one call (convenience wrapper)."""
-    return eval_xi(BT_dual, sample_outcomes_tn(A_pi, R, n, n_shots, rng))
 
 
 print("\nPaper-style per-shot TN shadow (polynomial-cost sequential MPS "
