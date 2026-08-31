@@ -759,7 +759,6 @@ print(f"Tr[rho] (mitig): {trace_of(vec_mitig):.6f}")
 
 # Per-term ideal expectations and SPL PTM eigenvalues; cached for the
 # DEPTH=1 sanity check and the 1/ev shadow estimator below.
-obs_terms_sup   = obs_terms_on_support(OBSERVABLE, OBS_SUPPORT)
 per_term_ideal  = [expect_B_rho_tn(vt, vec_ideal, NQUBITS).real
                    for vt in vec_A_terms]
 per_term_spl_ev = [
@@ -852,19 +851,12 @@ def shadow_decomposed(outcomes, dual, terms):
     return (val / len(outcomes)).real
 
 
-# Dense reference arm.  Both of these cost 4^|support| and are the reason a
-# global observable currently cannot be run; step (b)/(c) replaces the
-# estimator and gates this block to small supports.
-rho_obs_noisy = reduced_rho(vec_noisy, OBS_SUPPORT, NQUBITS)
-probs = sic_probs_on_support(rho_obs_noisy)
-raw_terms = [(P, c) for P, c in obs_terms_sup]
-
-raw_estimates = np.empty(N_TRIALS)
-for t in range(N_TRIALS):
-    out = sample_outcomes_on_support(probs, N_SHOTS, rng)
-    raw_estimates[t] = shadow_decomposed(out, DUAL, raw_terms)
-
-raw_mean, raw_std = raw_estimates.mean(), raw_estimates.std(ddof=1)
+# The raw (unmitigated) shadow arm used to live here, built on
+# reduced_rho -> sic_probs_on_support -> shadow_decomposed, all of which cost
+# 4^|support|.  It is now computed by the same polynomial TN sampler as the
+# mitigated arm, in section 7c below.  sic_probs_on_support,
+# sample_outcomes_on_support and shadow_decomposed above are retained for the
+# small-support dense cross-check that step (c) will gate.
 
 
 # ---------------------------------------------------------------------------
@@ -961,9 +953,13 @@ def build_xi_kernel(vec_B, n):
     return [np.einsum('lrp,kp->klr', A, M) for A in arrays]
 
 
-def sample_xi(A_pi, R, BT_dual, n, n_shots, rng):
-    """Sequential SIC sampling + ξ evaluation, batched across all n_shots
-    shots (vectorised in numpy).  Returns a real array of length n_shots.
+def sample_outcomes_tn(A_pi, R, n, n_shots, rng):
+    """Sequential conditional IC-POVM sampling off the vec(rho) MPS.
+
+    Sweeps left to right; at site q the conditional P(k_q | k_0..k_{q-1}) is a
+    4-way evaluation of (left history) x (site tensor contracted with
+    vec(PI[k])^*) x (right environment with vec(I) marginalised).
+    Returns an int array of shape (n_shots, n).
     Cost per trial: O(n · n_shots · D^2 · 4)."""
     # Left environments for all shots, initially all 1.
     L = np.ones((n_shots, 1), dtype=complex)
@@ -983,7 +979,19 @@ def sample_xi(A_pi, R, BT_dual, n, n_shots, rng):
         ks[:, q] = k_q
         # Update L: L[s, :] = tmp[s, k_q[s], :]
         L = tmp[np.arange(n_shots), k_q, :]
-    # ξ(s) via chain-product, batched.
+    return ks
+
+
+def eval_xi(BT_dual, ks):
+    """Per-shot scalar ξ(s) = Tr[O · D_{k(s)}] for the operator whose ξ-kernel
+    is `BT_dual`, evaluated on an *existing* outcome set `ks`.
+
+    Keeping this separate from the sampler is what lets a single shot set be
+    post-processed against several operators -- the raw observable A and the
+    TEM-mitigated B = M^dag(A) -- which is exactly what a hardware experiment
+    does: one IC-POVM dataset, several classical post-processings.
+    Cost: O(n · n_shots · D^2)."""
+    n_shots, n = ks.shape
     xi_L = np.ones((n_shots, 1), dtype=complex)
     for q in range(n):
         M = BT_dual[q][ks[:, q]]                                # (S, l_q, r_q)
@@ -991,30 +999,55 @@ def sample_xi(A_pi, R, BT_dual, n, n_shots, rng):
     return xi_L.squeeze(axis=1).real
 
 
+def sample_xi(A_pi, R, BT_dual, n, n_shots, rng):
+    """Sample outcomes and evaluate ξ in one call (convenience wrapper)."""
+    return eval_xi(BT_dual, sample_outcomes_tn(A_pi, R, n, n_shots, rng))
+
+
 print("\nPaper-style per-shot TN shadow (polynomial-cost sequential MPS "
       "sampling) ...")
 A_pi, R_env = build_sic_sampler(vec_noisy, NQUBITS)
-BT_dual = build_xi_kernel(vec_B, NQUBITS)
+BT_dual_B = build_xi_kernel(vec_B, NQUBITS)   # mitigated:  B = M^dag(A)
+BT_dual_A = build_xi_kernel(vec_A, NQUBITS)   # raw:        A itself
 print(f"  Pre-computed sampler arrays (vec_rho bond <= {vec_noisy.max_bond()},"
-      f" vec_B bond <= {vec_B.max_bond()}).")
+      f" vec_B bond <= {vec_B.max_bond()},"
+      f" vec_A bond <= {vec_A.max_bond()}).")
 
+# One shot set per trial, post-processed twice: against vec(A) for the raw
+# (unmitigated) estimate and against vec(B) for the TEM-mitigated one.  Both
+# arms therefore see identical shots, which is both what a hardware run does
+# and what makes their difference a paired comparison.
 paper_estimates = np.empty(N_TRIALS)
-last_xi_shots = None
+raw_estimates   = np.empty(N_TRIALS)
+last_xi_shots = last_xi_raw = None
 for t in range(N_TRIALS):
-    last_xi_shots = sample_xi(A_pi, R_env, BT_dual, NQUBITS, N_SHOTS, rng)
+    ks_t          = sample_outcomes_tn(A_pi, R_env, NQUBITS, N_SHOTS, rng)
+    last_xi_raw   = eval_xi(BT_dual_A, ks_t)
+    last_xi_shots = eval_xi(BT_dual_B, ks_t)
+    raw_estimates[t]   = last_xi_raw.mean()
     paper_estimates[t] = last_xi_shots.mean()
 paper_mean, paper_std = paper_estimates.mean(), paper_estimates.std(ddof=1)
-print(f"Paper-style TEM shadow ({N_TRIALS} trials x {N_SHOTS} shots):")
+raw_mean,   raw_std   = raw_estimates.mean(),   raw_estimates.std(ddof=1)
+print(f"TN shadow estimators ({N_TRIALS} trials x {N_SHOTS} shots, shared shots):")
+print(f"  <H>_raw   = {raw_mean:+.6f} +/- {raw_std:.4f}    "
+      f"bias = {raw_mean - exp_ideal:+.4f}    "
+      f"(target exp_noisy = {exp_noisy:+.6f})")
 print(f"  <H>_paper = {paper_mean:+.6f} +/- {paper_std:.4f}    "
       f"bias = {paper_mean - exp_ideal:+.4f}    "
       f"(target exp_obs_side = {exp_obs_side:+.6f})")
 
-# Empirical per-shot shadow norm from the actual shots (paper's measurement-
-# overhead diagnostic, Appendix K).
-emp_shadow_norm = last_xi_shots.std(ddof=1)
-print(f"  empirical shadow norm sqrt(Var[xi]) = {emp_shadow_norm:.4f}  =>  "
-      f"per-trial std on mean = {emp_shadow_norm / np.sqrt(N_SHOTS):.4f}  "
+# Empirical per-shot shadow norms from the actual shots (paper's measurement-
+# overhead diagnostic, Appendix K).  Their ratio is the sampling overhead
+# gamma that TEM pays for unbiasedness.
+emp_shadow_norm     = last_xi_shots.std(ddof=1)
+emp_shadow_norm_raw = last_xi_raw.std(ddof=1)
+print(f"  empirical shadow norm sqrt(Var[xi]):  raw = {emp_shadow_norm_raw:.4f}, "
+      f"TEM = {emp_shadow_norm:.4f}")
+print(f"  => per-trial std on mean = {emp_shadow_norm / np.sqrt(N_SHOTS):.4f}  "
       f"(observed across trials: {paper_std:.4f})")
+if emp_shadow_norm_raw > 0:
+    print(f"  => measurement overhead gamma = "
+          f"{emp_shadow_norm / emp_shadow_norm_raw:.3f}")
 
 
 # ---------------------------------------------------------------------------
@@ -1062,10 +1095,9 @@ for j, n_shots in enumerate(SHOT_GRID):
     raws = np.empty(N_TRIALS_SWEEP)
     papers = np.empty(N_TRIALS_SWEEP)
     for t in range(N_TRIALS_SWEEP):
-        out = sample_outcomes_on_support(probs, n_shots, rng)
-        raws[t] = shadow_decomposed(out, DUAL, raw_terms)
-        papers[t] = sample_xi(A_pi, R_env, BT_dual,
-                              NQUBITS, n_shots, rng).mean()
+        ks_t      = sample_outcomes_tn(A_pi, R_env, NQUBITS, n_shots, rng)
+        raws[t]   = eval_xi(BT_dual_A, ks_t).mean()
+        papers[t] = eval_xi(BT_dual_B, ks_t).mean()
     raw_grid_mean[j] = raws.mean()
     raw_grid_std[j]  = raws.std(ddof=1)
     paper_grid_mean[j] = papers.mean()
