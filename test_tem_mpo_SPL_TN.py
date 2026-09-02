@@ -1363,12 +1363,10 @@ if TROTTER_GRID:
                  color="#0ea5e9", lw=1.5, ms=5, capsize=3,
                  label=f"TEM  (S = {PAPER_SHOTS:,})")
     axb.axhline(0.0, color="grey", lw=0.6, alpha=0.5)
-    # The parity spans ~1 at t=0 down to ~1e-4, so a linear axis collapses
-    # every step but the revival onto zero.  symlog keeps both visible and
-    # still shows sign changes.
-    _finite = [abs(v) for v in sweep["obs"] if v and np.isfinite(v)]
-    axb.set_yscale("symlog",
-                   linthresh=max(1e-6, min(_finite) if _finite else 1e-3))
+    # Linear y, as in the paper's Fig. 3b.  The dynamics are a period-3
+    # revival between ~0 and ~0.85 rather than a decay, so a linear axis reads
+    # fine; the near-zero steps sit on the axis exactly as they do there.
+    axb.set_ylim(-1.5, 1.5)
     axb.set_ylabel(rf"$\langle {OBSERVABLE_LABEL[1:-1]} \rangle$")
     axb.set_title(f"TFIM Trotter dynamics, n = {NQUBITS}, "
                   f"h = {TFIM_H}, J = {TFIM_J}, $\delta t$ = {TFIM_DT}, "
@@ -1376,8 +1374,18 @@ if TROTTER_GRID:
     axb.legend(fontsize=9)
     axb.grid(alpha=0.25)
 
-    axc.plot(t, sweep["overhead"], "o-", color="#7c3aed", lw=1.5, ms=5,
-             label=r"$\Delta \bar O_{\rm n.m.} / \Delta \bar O_{\rm noisy}$")
+    axc.plot(t, sweep["overhead"], "o", color="#16a34a", ms=6,
+             label="TEM (measured)")
+    # Paper Fig. 3c overlays gamma_PEC (for PEC) and sqrt(gamma_PEC) (for TEM).
+    # One Trotter step applies noise layer 1 twice and layer 2 twice, so the
+    # per-step overhead is (g1 * g2)^2 and TEM's prediction is its square root.
+    if CIRCUIT == "tfim":
+        _g_step = (gamma_pec(gens_even) * gamma_pec(gens_odd)) ** 2
+        _tt = np.linspace(0, max(t), 100)
+        axc.plot(_tt, _g_step ** (_tt / 2.0), "-", color="#16a34a", lw=1.3,
+                 label=r"$\sqrt{\gamma_{\rm PEC}}$")
+        axc.plot(_tt, _g_step ** _tt, "-", color="#2563eb", lw=1.3,
+                 label=r"$\gamma_{\rm PEC}$ (PEC, not simulated)")
     axc.set_yscale("log")
     axc.set_xlabel("Trotter step")
     axc.set_ylabel("measurement overhead")
