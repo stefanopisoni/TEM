@@ -1275,7 +1275,19 @@ if SINGLE_DEPTH_DIAGNOSTICS:
 
 TROTTER_GRID  = list(range(1, N_TROTTER + 1))
 PAPER_SHOTS   = 300 * 10_000     # paper Fig. 3: 300 circuits x 10^4 shots
-N_VAR_SHOTS   = 10_000           # shots used only to estimate Var[xi]
+N_VAR_SHOTS   = 100_000          # shots used only to estimate Var[xi]
+# WARNING on the analytic error bar.  sqrt(Var[xi]/S) is only as good as the
+# estimate of Var[xi], and under a strongly biased Pauli frame xi is violently
+# heavy-tailed: a shot in which some qubit lands in the rare x/y basis carries
+# dual weight 1/p_x = 1000 per such factor.  Measured at Trotter step 3 with
+# (0.001, 0.001, 0.998), a SINGLE shot out of 200,000 carried 79% of sum(xi^2),
+# the top 10 carried 97%.  Consequently std(xi_B) across six independent draws
+# spanned 2.34-37.36 at S = 10^4 (a factor 16) and 15.0-27.4 at S = 10^5
+# (a factor 1.8).  10^4 is far too few; the error bars it produces are noise.
+# The proper fix is to stop sampling the variance and contract it exactly:
+#     E[xi^2] = sum_k Tr[rho PI_k] (Tr[B D_k])^2
+# factorises site-wise through T[a,b,c] = sum_k PI_k*[a] D_k[b] D_k[c], giving
+# a three-layer TN (vec(rho) with two copies of vec(B)).  Not yet implemented.
 SUBLAYERS_PER_STEP = 4
 
 if CIRCUIT != "tfim":
@@ -1329,10 +1341,21 @@ for _t in TROTTER_GRID:
     # per-shot variances -> analytic error bars at PAPER_SHOTS
     _Api, _R = build_povm_sampler(_state_noisy, NQUBITS)
     _ks      = sample_outcomes_tn(_Api, _R, NQUBITS, N_VAR_SHOTS, rng)
-    _v_raw   = eval_xi(build_xi_kernel(vec_A, NQUBITS), _ks).std(ddof=1)
-    _v_tem   = eval_xi(build_xi_kernel(_vB,   NQUBITS), _ks).std(ddof=1)
+    _xi_raw  = eval_xi(build_xi_kernel(vec_A, NQUBITS), _ks)
+    _xi_tem  = eval_xi(build_xi_kernel(_vB,   NQUBITS), _ks)
+    _v_raw   = _xi_raw.std(ddof=1)
+    _v_tem   = _xi_tem.std(ddof=1)
     _err_raw = _v_raw / np.sqrt(PAPER_SHOTS)
     _err_tem = _v_tem / np.sqrt(PAPER_SHOTS)
+    # How concentrated is sum(xi^2)?  If a handful of shots dominate it, the
+    # sampled variance -- and hence the error bar -- is not trustworthy.
+    _sq   = np.sort(_xi_tem ** 2)[::-1]
+    _top  = _sq[:10].sum() / _sq.sum() if _sq.sum() > 0 else 0.0
+    if _top > 0.5:
+        print(f"     ** top 10 of {N_VAR_SHOTS} shots carry {100*_top:.0f}% of "
+              f"sum(xi^2): Var[xi] is dominated by rare events, so the error "
+              f"bar\n        at this step is unreliable.  Raise N_VAR_SHOTS or "
+              f"use a less biased POVM.")
 
     for _k, _v in (("t", _t), ("ideal", _e_ideal), ("noisy", _e_noisy),
                    ("obs", _e_obs), ("err_raw", _err_raw), ("err_tem", _err_tem),
