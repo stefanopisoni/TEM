@@ -10,6 +10,8 @@ materialised; cost ~ n * (D^2 * bond_MPO * 4)^2.
 Cross-checked against the dense reference in test_tem_mpo_SPL.py.
 """
 
+import time
+
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -40,6 +42,10 @@ SEED = 42
 # 1..4 steps), so chi = 16 silently destroys anything past step 2.  Watch the
 # Tr[rho] diagnostic -- it is 1 for an untruncated state.
 COMPRESS_BOND = 128
+
+# Peak size allowed for the (shots x bond x bond) intermediates inside the
+# shot estimator; both the sampler and eval_xi batch over shots to respect it.
+MEM_BUDGET_BYTES = 512 * 1024 ** 2
 
 # Which Form-B route to use to build vec(B) = M^dag(A) for the per-shot
 # estimator Tr[D_k · B]:
@@ -1104,6 +1110,13 @@ def sample_outcomes_tn(A_pi, R, n, n_shots, rng):
     vec(PI[k])^*) x (right environment with vec(I) marginalised).
     Returns an int array of shape (n_shots, n).
     Cost per trial: O(n · n_shots · D^2 · 4)."""
+    bond_sq = max(a.shape[1] * a.shape[2] for a in A_pi)
+    chunk = _shot_chunk(bond_sq * N_OUTCOMES)
+    if chunk < n_shots:                    # batch, same stream semantics
+        return np.concatenate([
+            sample_outcomes_tn(A_pi, R, n, min(chunk, n_shots - a), rng)
+            for a in range(0, n_shots, chunk)], axis=0)
+
     # Left environments for all shots, initially all 1.
     L = np.ones((n_shots, 1), dtype=complex)
     ks = np.empty((n_shots, n), dtype=np.int8)
@@ -1126,6 +1139,15 @@ def sample_outcomes_tn(A_pi, R, n, n_shots, rng):
     return ks
 
 
+def _shot_chunk(bond_sq, budget_bytes=None):
+    """Shots per batch so that a (chunk, D, D) complex intermediate stays
+    inside the memory budget.  Resolved at call time, not at def time, so
+    MEM_BUDGET_BYTES can be changed at runtime."""
+    if budget_bytes is None:
+        budget_bytes = MEM_BUDGET_BYTES
+    return max(1, int(budget_bytes / (16.0 * max(bond_sq, 1))))
+
+
 def eval_xi(BT_dual, ks):
     """Per-shot scalar ξ(s) = Tr[O · D_{k(s)}] for the operator whose ξ-kernel
     is `BT_dual`, evaluated on an *existing* outcome set `ks`.
@@ -1134,13 +1156,23 @@ def eval_xi(BT_dual, ks):
     post-processed against several operators -- the raw observable A and the
     TEM-mitigated B = M^dag(A) -- which is exactly what a hardware experiment
     does: one IC-POVM dataset, several classical post-processings.
-    Cost: O(n · n_shots · D^2)."""
+    Cost: O(n · n_shots · D^2).
+
+    Batched over shots: the per-site gather BT_dual[q][ks[:, q]] has shape
+    (n_shots, l_q, r_q), which at bond 400 is ~2.6 GB per 10^4 shots.  Without
+    batching a 10^6-shot run at that bond needs hundreds of GB."""
     n_shots, n = ks.shape
-    xi_L = np.ones((n_shots, 1), dtype=complex)
-    for q in range(n):
-        M = BT_dual[q][ks[:, q]]                                # (S, l_q, r_q)
-        xi_L = np.einsum('sl,slr->sr', xi_L, M)
-    return xi_L.squeeze(axis=1).real
+    bond_sq = max(k.shape[1] * k.shape[2] for k in BT_dual)
+    chunk = _shot_chunk(bond_sq)
+    out = np.empty(n_shots, dtype=float)
+    for a in range(0, n_shots, chunk):
+        b = min(a + chunk, n_shots)
+        xi_L = np.ones((b - a, 1), dtype=complex)
+        for q in range(n):
+            M = BT_dual[q][ks[a:b, q]]                          # (chunk, l, r)
+            xi_L = np.einsum('sl,slr->sr', xi_L, M)
+        out[a:b] = xi_L.squeeze(axis=1).real
+    return out
 
 
 print("\nPaper-style per-shot TN shadow (polynomial-cost sequential MPS "
@@ -1210,100 +1242,118 @@ print("=" * 70)
 print(f"  PTM cross-check (DEPTH=1 noise): predicted noisy = {predicted_noisy:+.6f}, "
       f"TN noisy = {exp_noisy:+.6f}, |delta| = {abs(predicted_noisy-exp_noisy):.2e}")
 
-# Bar-chart data (rendered later as an inset of the convergence plot).
-bar_labels = ["ideal (TN)", "noisy (TN)", "ideal + TEM",
-               "shadow raw", "shadow + TEM"]
-bar_values = [exp_ideal, exp_noisy, exp_mitig, raw_mean, paper_mean]
-bar_errs   = [0.0, 0.0, 0.0, raw_std, paper_std]
-bar_colors = ["#3b82f6", "#ef4444", "#10b981", "#f59e0b", "#0ea5e9"]
+# ---------------------------------------------------------------------------
+# 9. Fig. 3b / 3c: observable dynamics versus Trotter step
+# ---------------------------------------------------------------------------
+# Fig. 3b of arXiv:2307.11740 plots <O> against Trotter step for the exact,
+# unmitigated and TEM-mitigated estimates; Fig. 3c plots the measurement
+# overhead, the ratio of mitigated to unmitigated estimation error.
+#
+# Error bars are NOT empirical scatter over repeated shot sets.  The paper's
+# caption states they are "the estimation errors ... computed using Eq. (B.3)",
+# i.e. analytic.  We do the same, which is also what makes the sweep tractable:
+#
+#   mean   <O> = Tr[B rho_noisy]           exact, one TN contraction
+#   error  sqrt(Var[xi] / S)               Var[xi] estimated from N_VAR_SHOTS
+#
+# The per-shot estimator costs O(S n D^2), and vec(B) saturates the bond cap
+# by Trotter step 3, so evaluating the paper's full S = 300 x 10^4 budget would
+# take hours *per step* to produce a number we already know exactly.  Drawing
+# N_VAR_SHOTS ~ 10^4 pins Var[xi] to ~1/sqrt(2 N) ~ 0.7% and the error bar is
+# then scaled analytically to any S.
+#
+# The forward evolution is run once and snapshotted after each Trotter step,
+# so the sweep costs O(T) forward passes rather than O(T^2).
 
+TROTTER_GRID  = list(range(1, N_TROTTER + 1))
+PAPER_SHOTS   = 300 * 10_000     # paper Fig. 3: 300 circuits x 10^4 shots
+N_VAR_SHOTS   = 10_000           # shots used only to estimate Var[xi]
+SUBLAYERS_PER_STEP = 4
+
+if CIRCUIT != "tfim":
+    print("\n[skip] the Trotter sweep is only meaningful for CIRCUIT='tfim'")
+    TROTTER_GRID = []
+
+sweep = {k: [] for k in ("t", "ideal", "noisy", "mitig", "obs",
+                         "err_raw", "err_tem", "overhead", "tr", "bond_B")}
+
+_state_noisy = vec_zero_state_mps(NQUBITS)
+_state_ideal = vec_zero_state_mps(NQUBITS)
+print(f"\nTrotter sweep: steps {TROTTER_GRID}, chi = {COMPRESS_BOND}, "
+      f"error bars at S = {PAPER_SHOTS:,}")
+for _t in TROTTER_GRID:
+    _t0 = time.perf_counter()
+    # advance one Trotter step (four sub-layers) on both trajectories
+    for _L in LAYERS[(_t - 1) * SUBLAYERS_PER_STEP: _t * SUBLAYERS_PER_STEP]:
+        apply_ops_forward(_state_ideal, _L["ops"], COMPRESS_BOND)
+        apply_ops_forward(_state_noisy, _L["ops"], COMPRESS_BOND)
+        _state_noisy = apply_noise_sweep(_state_noisy, _L["gens"], NQUBITS,
+                                         COMPRESS_BOND)
+    _layers_t = LAYERS[:_t * SUBLAYERS_PER_STEP]
+
+    _e_ideal = expect_B_rho_tn(vec_A, _state_ideal, NQUBITS).real
+    _e_noisy = expect_B_rho_tn(vec_A, _state_noisy, NQUBITS).real
+    _vB      = apply_M_dagger(vec_A, _layers_t, NQUBITS, COMPRESS_BOND)
+    _e_obs   = expect_B_rho_tn(_vB, _state_noisy, NQUBITS).real
+    _vm      = mitigate_state(_state_noisy, _layers_t, NQUBITS, COMPRESS_BOND)
+    _e_mit   = expect_B_rho_tn(vec_A, _vm, NQUBITS).real
+    _tr      = expect_B_rho_tn(vec_I_mps, _state_noisy, NQUBITS).real
+
+    # per-shot variances -> analytic error bars at PAPER_SHOTS
+    _Api, _R = build_povm_sampler(_state_noisy, NQUBITS)
+    _ks      = sample_outcomes_tn(_Api, _R, NQUBITS, N_VAR_SHOTS, rng)
+    _v_raw   = eval_xi(build_xi_kernel(vec_A, NQUBITS), _ks).std(ddof=1)
+    _v_tem   = eval_xi(build_xi_kernel(_vB,   NQUBITS), _ks).std(ddof=1)
+    _err_raw = _v_raw / np.sqrt(PAPER_SHOTS)
+    _err_tem = _v_tem / np.sqrt(PAPER_SHOTS)
+
+    for _k, _v in (("t", _t), ("ideal", _e_ideal), ("noisy", _e_noisy),
+                   ("mitig", _e_mit), ("obs", _e_obs), ("err_raw", _err_raw),
+                   ("err_tem", _err_tem),
+                   ("overhead", _err_tem / _err_raw if _err_raw > 0 else np.nan),
+                   ("tr", _tr), ("bond_B", _vB.max_bond())):
+        sweep[_k].append(_v)
+    print(f"  step {_t:>2}: ideal {_e_ideal:+.6f}  noisy {_e_noisy:+.6f}  "
+          f"TEM {_e_obs:+.6f} +/- {_err_tem:.2e}  gamma {sweep['overhead'][-1]:6.2f}  "
+          f"Tr {_tr:.5f}  |B| {_vB.max_bond():>4}  [{time.perf_counter()-_t0:.0f}s]",
+          flush=True)
+    if abs(_tr - 1.0) > 1e-3:
+        print(f"     ** Tr[rho] off by {abs(_tr-1):.1e}: chi = {COMPRESS_BOND} "
+              f"is too small at this depth; values above are truncation error.")
 
 # ---------------------------------------------------------------------------
-# 9. Convergence sweep: <H> versus shot count
-# ---------------------------------------------------------------------------
-SHOT_GRID = [1000, 3000, 10000, 30000, 100000, 1000000]
-N_TRIALS_SWEEP = N_TRIALS
+if TROTTER_GRID:
+    fig, (axb, axc) = plt.subplots(
+        2, 1, figsize=(8.4, 8.0), sharex=True,
+        gridspec_kw={"height_ratios": [2.1, 1.0]})
 
-print(f"\nShot-count sweep: {SHOT_GRID}, {N_TRIALS_SWEEP} trials per point ...")
-raw_grid_mean = np.empty(len(SHOT_GRID))
-raw_grid_std = np.empty(len(SHOT_GRID))
-paper_grid_mean = np.empty(len(SHOT_GRID))
-paper_grid_std = np.empty(len(SHOT_GRID))
+    t = np.array(sweep["t"])
+    axb.plot(t, sweep["ideal"], "k-", lw=1.6, marker="o", ms=4,
+             label="exact (noiseless TN)")
+    axb.plot(t, sweep["noisy"], "--", color="#ef4444", lw=1.5, marker="s",
+             ms=4, label="unmitigated")
+    axb.errorbar(t, sweep["obs"], yerr=sweep["err_tem"], fmt="^-",
+                 color="#0ea5e9", lw=1.5, ms=5, capsize=3,
+                 label=f"TEM  (S = {PAPER_SHOTS:,})")
+    axb.axhline(0.0, color="grey", lw=0.6, alpha=0.5)
+    axb.set_ylabel(rf"$\langle {OBSERVABLE_LABEL[1:-1]} \rangle$")
+    axb.set_title(f"TFIM Trotter dynamics, n = {NQUBITS}, "
+                  f"h = {TFIM_H}, J = {TFIM_J}, $\delta t$ = {TFIM_DT}, "
+                  f"$\chi \leq$ {COMPRESS_BOND}")
+    axb.legend(fontsize=9)
+    axb.grid(alpha=0.25)
 
-for j, n_shots in enumerate(SHOT_GRID):
-    raws = np.empty(N_TRIALS_SWEEP)
-    papers = np.empty(N_TRIALS_SWEEP)
-    for t in range(N_TRIALS_SWEEP):
-        ks_t      = sample_outcomes_tn(A_pi, R_env, NQUBITS, n_shots, rng)
-        raws[t]   = eval_xi(BT_dual_A, ks_t).mean()
-        papers[t] = eval_xi(BT_dual_B, ks_t).mean()
-    raw_grid_mean[j] = raws.mean()
-    raw_grid_std[j]  = raws.std(ddof=1)
-    paper_grid_mean[j] = papers.mean()
-    paper_grid_std[j]  = papers.std(ddof=1)
-    print(f"  N={n_shots:6d} : raw = {raws.mean():+.4f} +/- {raws.std(ddof=1):.4f}    "
-          f"paper TEM = {papers.mean():+.4f} +/- {papers.std(ddof=1):.4f}")
+    axc.plot(t, sweep["overhead"], "o-", color="#7c3aed", lw=1.5, ms=5,
+             label=r"$\Delta \bar O_{\rm n.m.} / \Delta \bar O_{\rm noisy}$")
+    axc.set_yscale("log")
+    axc.set_xlabel("Trotter step")
+    axc.set_ylabel("measurement overhead")
+    axc.grid(alpha=0.25, which="both")
+    axc.legend(fontsize=9)
 
-fig, ax = plt.subplots(figsize=(10.0, 6.2))
-
-# Vertical band marking the shot count used for the bar-chart inset.
-ax.axvline(N_SHOTS, color="grey", linewidth=8, alpha=0.18, zorder=0,
-            label=f"bar-chart shot count  (N={N_SHOTS})")
-
-# Reference horizontals: ideal (dashed blue), noisy exact (dashed red),
-# TEM M-map exact (dotted green -- the asymptote 'shadow + TEM' targets).
-ax.axhline(exp_ideal, color="#3b82f6", linestyle="--", linewidth=1.4,
-            label=f"ideal (TN)  ({exp_ideal:+.4f})")
-ax.axhline(exp_noisy, color="#ef4444", linestyle="--", linewidth=1.4,
-            label=f"noisy (TN)  ({exp_noisy:+.4f})")
-ax.axhline(exp_mitig, color="#10b981", linestyle=":", linewidth=1.8,
-            label=f"ideal + TEM  ({exp_mitig:+.4f})")
-
-# Convergence curves (legend labels carry converged estimate at the largest N).
-_raw_label = (f"shadow raw  ({raw_grid_mean[-1]:+.4f} $\\pm$ "
-              f"{raw_grid_std[-1]:.4f} @ N={SHOT_GRID[-1]})")
-_paper_label = (f"shadow + TEM  ({paper_grid_mean[-1]:+.4f} $\\pm$ "
-                f"{paper_grid_std[-1]:.4f} @ N={SHOT_GRID[-1]})")
-ax.errorbar(SHOT_GRID, raw_grid_mean, yerr=raw_grid_std,
-            fmt="o-", color="#f59e0b", capsize=4, label=_raw_label)
-ax.errorbar(SHOT_GRID, paper_grid_mean, yerr=paper_grid_std,
-            fmt="^-", color="#0ea5e9", capsize=4, label=_paper_label)
-ax.set_xscale("log")
-ax.set_xlabel("number of shots")
-ax.set_ylabel(rf"$\langle {OBSERVABLE_LABEL[1:-1]} \rangle$ (layer = RY + CZ, noise = Pauli (3x{NQUBITS} 1qb gens + {NQUBITS-1} 2qb ZZ gens))")
-ax.set_title(
-    f"Shot-count convergence  (N_trials: {N_TRIALS_SWEEP}, B-method: {VEC_B_METHOD}, "
-    f"$\chi \leq {COMPRESS_BOND}$, N_qb:{NQUBITS}, L:{DEPTH})"
-)
-ax.grid(True, which="both", alpha=0.25)
-ax.legend(loc="upper right", fontsize=9)
-
-# Inset: bar chart of single-N (= N_SHOTS) results, anchored at bottom-right.
-# Use numeric x positions + explicit tick labels to avoid the parent's
-# log-numeric x-axis unit registry clashing with categorical strings.
-ax_in = ax.inset_axes([0.62, 0.05, 0.35, 0.35], zorder=5)
-ax_in.set_facecolor("white")
-for spine in ax_in.spines.values():
-    spine.set_edgecolor("black")
-    spine.set_linewidth(0.8)
-_xpos = np.arange(len(bar_labels))
-in_bars = ax_in.bar(_xpos, bar_values, yerr=bar_errs,
-                    color=bar_colors, alpha=0.9, capsize=3, ecolor="gray")
-ax_in.set_xticks(_xpos)
-ax_in.set_xticklabels(bar_labels, rotation=30, fontsize=7, ha="right")
-ax_in.axhline(exp_ideal, linestyle="--", linewidth=0.8,
-              color="#3b82f6", alpha=0.6)
-ax_in.set_title(
-    f"shadow estimators @ N={N_SHOTS} ({N_TRIALS} trials)", fontsize=9)
-ax_in.tick_params(axis="y", labelsize=7)
-for bar, v in zip(in_bars, bar_values):
-    ax_in.text(bar.get_x() + bar.get_width() / 2, v, f"{v:+.3f}",
-               ha="center", va="bottom" if v >= 0 else "top", fontsize=6)
-ax_in.grid(True, alpha=0.2, axis="y")
-
-plt.tight_layout()
-_fname = f"TEM_{obs_name}_N{NQUBITS}_L{DEPTH}_chi{COMPRESS_BOND}_{VEC_B_METHOD}.pdf"
-plt.savefig(_fname, dpi=300)
-print(f"\nSaved combined plot to {_fname}")
-
+    plt.tight_layout()
+    _fname = (f"TEM_fig3_{obs_name}_N{NQUBITS}_T{max(TROTTER_GRID)}"
+              f"_chi{COMPRESS_BOND}_{VEC_B_METHOD}.pdf")
+    plt.savefig(_fname, dpi=300)
+    print(f"\nSaved Fig. 3b/3c-style plot to {_fname}")
 
