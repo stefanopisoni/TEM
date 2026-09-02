@@ -30,7 +30,7 @@ NQUBITS = 10
 #   "ry_cz" -- the original random-angle RY layer + CZ chain, kept for
 #              regression against every earlier result in this repo.
 CIRCUIT   = "tfim"          # "tfim" | "ry_cz"
-N_TROTTER = 2               # Trotter steps            (tfim only)
+N_TROTTER = 5               # Trotter steps            (tfim only)
 TFIM_H, TFIM_J, TFIM_DT = 1.0, 0.5236, 0.5   # paper Fig. 3 caption
 RY_CZ_DEPTH = 1             # number of RY+CZ layers   (ry_cz only)
 N_SHOTS = 1000000
@@ -41,7 +41,7 @@ SEED = 42
 # bond of the TFIM circuit grows by ~x4 per Trotter step (4, 16, 64, 256 for
 # 1..4 steps), so chi = 16 silently destroys anything past step 2.  Watch the
 # Tr[rho] diagnostic -- it is 1 for an untruncated state.
-COMPRESS_BOND = 128
+COMPRESS_BOND = 400
 
 # Peak size allowed for the (shots x bond x bond) intermediates inside the
 # shot estimator; both the sampler and eval_xi batch over shots to respect it.
@@ -59,6 +59,12 @@ MEM_BUDGET_BYTES = 512 * 1024 ** 2
 # Both routes feed the same per-shot sampler (`sample_outcomes_tn` +
 # `eval_xi`).
 VEC_B_METHOD = "mpo"
+
+# The single-depth block below runs the full analysis once at maximum depth:
+# both M^dag routes, the state-side map, the two cross-checks and a shot
+# estimate.  It is a debugging aid, and its results are the last point of the
+# Trotter sweep in section 9, so it is pure duplication for a production run.
+SINGLE_DEPTH_DIAGNOSTICS = False
 
 # Single-qubit IC-POVM used for the shots.  "sic" is the symmetric
 # tetrahedral frame; "pauli" is the paper's randomised Pauli measurement with
@@ -638,25 +644,26 @@ def apply_M_dagger(vec_obs, layers, n, max_bond, cutoff=1e-12):
     return state
 
 
-print("\nBuilding ideal and noisy vec-MPS via per-layer pipeline ...")
-vec_ideal = run_pipeline(LAYERS, NQUBITS, COMPRESS_BOND, noiseless=True)
-vec_noisy = run_pipeline(LAYERS, NQUBITS, COMPRESS_BOND, noiseless=False)
-print(f"  ideal  vec MPS max bond = {vec_ideal.max_bond()}")
-print(f"  noisy  vec MPS max bond = {vec_noisy.max_bond()}")
+if SINGLE_DEPTH_DIAGNOSTICS:
+    print("\nBuilding ideal and noisy vec-MPS via per-layer pipeline ...")
+    vec_ideal = run_pipeline(LAYERS, NQUBITS, COMPRESS_BOND, noiseless=True)
+    vec_noisy = run_pipeline(LAYERS, NQUBITS, COMPRESS_BOND, noiseless=False)
+    print(f"  ideal  vec MPS max bond = {vec_ideal.max_bond()}")
+    print(f"  noisy  vec MPS max bond = {vec_noisy.max_bond()}")
 
-print("Applying TEM mitigation map M = N^{-1} ...")
-vec_mitig = mitigate_state(vec_noisy, LAYERS, NQUBITS, COMPRESS_BOND)
-print(f"  mitig  vec MPS max bond = {vec_mitig.max_bond()}")
+    print("Applying TEM mitigation map M = N^{-1} ...")
+    vec_mitig = mitigate_state(vec_noisy, LAYERS, NQUBITS, COMPRESS_BOND)
+    print(f"  mitig  vec MPS max bond = {vec_mitig.max_bond()}")
 
 print("Building vec(A) and vec(B = M^dag(A)) for observable-side TEM ...")
 OBS_PAULI_TERMS = obs_to_pauli_strings(OBSERVABLE, NQUBITS)
 vec_A = vec_observable_mps(OBS_PAULI_TERMS, NQUBITS)
 print(f"  vec(A) max bond = {vec_A.max_bond()}")
 
-# Method 1 (Form B, direct): apply M^dag's factors to vec(A) on the fly.
-vec_B_direct = apply_M_dagger(vec_A, LAYERS, NQUBITS, COMPRESS_BOND)
-print(f"  Method 1 (direct):    vec(B) max bond = {vec_B_direct.max_bond()}")
-
+if SINGLE_DEPTH_DIAGNOSTICS:
+    # Method 1 (Form B, direct): apply M^dag's factors to vec(A) on the fly.
+    vec_B_direct = apply_M_dagger(vec_A, LAYERS, NQUBITS, COMPRESS_BOND)
+    print(f"  Method 1 (direct):    vec(B) max bond = {vec_B_direct.max_bond()}")
 
 # ---------------------------------------------------------------------------
 # 5c. Standalone MPO construction of M^dag (paper App. G, middle-out)
@@ -777,18 +784,18 @@ def build_M_dag_mpo(layers, n, max_bond, cutoff=1e-12):
     return M
 
 
-# Method 2 (Form B, MPO): build M^dag as a standalone MPO, then apply to vec(A).
-M_dag_mpo = build_M_dag_mpo(LAYERS, NQUBITS, COMPRESS_BOND)
-vec_B_mpo = M_dag_mpo.apply(vec_A)
-vec_B_mpo.compress(max_bond=COMPRESS_BOND)
-print(f"  Method 2 (MPO build): M_dag MPO bond = {M_dag_mpo.max_bond()}, "
-      f"vec(B) bond = {vec_B_mpo.max_bond()}")
+if SINGLE_DEPTH_DIAGNOSTICS:
+    # Method 2 (Form B, MPO): build M^dag as a standalone MPO, then apply to vec(A).
+    M_dag_mpo = build_M_dag_mpo(LAYERS, NQUBITS, COMPRESS_BOND)
+    vec_B_mpo = M_dag_mpo.apply(vec_A)
+    vec_B_mpo.compress(max_bond=COMPRESS_BOND)
+    print(f"  Method 2 (MPO build): M_dag MPO bond = {M_dag_mpo.max_bond()}, "
+          f"vec(B) bond = {vec_B_mpo.max_bond()}")
 
-# Pick the production vec_B from VEC_B_METHOD; both feed the same sampler.
-vec_B = vec_B_direct if VEC_B_METHOD == "direct" else vec_B_mpo
-print(f"  Production sampler uses Method '{VEC_B_METHOD}' "
-      f"(vec(B) bond = {vec_B.max_bond()})")
-
+    # Pick the production vec_B from VEC_B_METHOD; both feed the same sampler.
+    vec_B = vec_B_direct if VEC_B_METHOD == "direct" else vec_B_mpo
+    print(f"  Production sampler uses Method '{VEC_B_METHOD}' "
+          f"(vec(B) bond = {vec_B.max_bond()})")
 
 # ---------------------------------------------------------------------------
 # 6. Scalar extraction from a vec(rho) MPS by TN contraction
@@ -856,61 +863,61 @@ def expect_A(vec_rho):
     return expect_B_rho_tn(vec_A, vec_rho, NQUBITS).real
 
 
-_traces = {"ideal": trace_of(vec_ideal),
-           "noisy": trace_of(vec_noisy),
-           "mitig": trace_of(vec_mitig)}
-print()
-for _k, _v in _traces.items():
-    print(f"Tr[rho] ({_k}): {_v:.6f}")
-_worst = max(abs(_v - 1.0) for _v in _traces.values())
-if _worst > 1e-3:
-    print(f"  ** WARNING: Tr[rho] is off by {_worst:.2e}.  COMPRESS_BOND"
-          f" = {COMPRESS_BOND} is too small for this circuit and depth;"
-          f"\n     every number below is truncation error, not physics."
-          f"  Raise COMPRESS_BOND.")
+if SINGLE_DEPTH_DIAGNOSTICS:
+    _traces = {"ideal": trace_of(vec_ideal),
+               "noisy": trace_of(vec_noisy),
+               "mitig": trace_of(vec_mitig)}
+    print()
+    for _k, _v in _traces.items():
+        print(f"Tr[rho] ({_k}): {_v:.6f}")
+    _worst = max(abs(_v - 1.0) for _v in _traces.values())
+    if _worst > 1e-3:
+        print(f"  ** WARNING: Tr[rho] is off by {_worst:.2e}.  COMPRESS_BOND"
+              f" = {COMPRESS_BOND} is too small for this circuit and depth;"
+              f"\n     every number below is truncation error, not physics."
+              f"  Raise COMPRESS_BOND.")
 
-# Per-term ideal expectations and SPL PTM eigenvalues; cached for the
-# DEPTH=1 sanity check and the 1/ev shadow estimator below.
-per_term_ideal  = [expect_B_rho_tn(vt, vec_ideal, NQUBITS).real
-                   for vt in vec_A_terms]
-per_term_spl_ev = [
-    spl_eigenvalue("".join(p for _, p in term),
-                   tuple(q for q, _ in term), generators, NQUBITS)
-    for _, term in OBSERVABLE
-]
+    # Per-term ideal expectations and SPL PTM eigenvalues; cached for the
+    # DEPTH=1 sanity check and the 1/ev shadow estimator below.
+    per_term_ideal  = [expect_B_rho_tn(vt, vec_ideal, NQUBITS).real
+                       for vt in vec_A_terms]
+    per_term_spl_ev = [
+        spl_eigenvalue("".join(p for _, p in term),
+                       tuple(q for q, _ in term), generators, NQUBITS)
+        for _, term in OBSERVABLE
+    ]
 
-exp_ideal = expect_A(vec_ideal)
-exp_noisy = expect_A(vec_noisy)
-exp_mitig = expect_A(vec_mitig)
+    exp_ideal = expect_A(vec_ideal)
+    exp_noisy = expect_A(vec_noisy)
+    exp_mitig = expect_A(vec_mitig)
 
-# TEM map should classically recover <A>_ideal up to truncation error.
-delta_mitig = abs(exp_mitig - exp_ideal)
-print(f"\nTEM-map cross-check (DEPTH={DEPTH}): "
-      f"<H>_mitig = {exp_mitig:+.6f}, <H>_ideal = {exp_ideal:+.6f}, "
-      f"|delta| = {delta_mitig:.2e}")
+    # TEM map should classically recover <A>_ideal up to truncation error.
+    delta_mitig = abs(exp_mitig - exp_ideal)
+    print(f"\nTEM-map cross-check (DEPTH={DEPTH}): "
+          f"<H>_mitig = {exp_mitig:+.6f}, <H>_ideal = {exp_ideal:+.6f}, "
+          f"|delta| = {delta_mitig:.2e}")
 
-# Observable-side cross-check: Tr[B rho_noisy] with B = M^dag(A) must equal
-# the state-side Tr[A rho_mitig] up to MPO truncation error in computing B.
-# Computed via TN inner product (per-leg [0,2,1,3] swap on vec(B), then
-# no-conjugation MPS-MPS contraction with vec(rho_noisy)).
-# Obs-side: compute <H>_obs via BOTH builds of vec(B), report side by side.
-exp_obs_direct = expect_B_rho_tn(vec_B_direct, vec_noisy, NQUBITS).real
-exp_obs_mpo    = expect_B_rho_tn(vec_B_mpo,    vec_noisy, NQUBITS).real
-delta_methods  = abs(exp_obs_direct - exp_obs_mpo)
-exp_obs_side   = exp_obs_direct if VEC_B_METHOD == "direct" else exp_obs_mpo
-delta_obs      = abs(exp_obs_side - exp_mitig)
-print(f"Obs-side cross-check (DEPTH={DEPTH}):")
-print(f"  Method 1 (direct):  <H>_obs = {exp_obs_direct:+.6f}, "
-      f"|delta vs <H>_state| = {abs(exp_obs_direct - exp_mitig):.2e}")
-print(f"  Method 2 (MPO):     <H>_obs = {exp_obs_mpo:+.6f}, "
-      f"|delta vs <H>_state| = {abs(exp_obs_mpo - exp_mitig):.2e}")
-print(f"  Method 1 vs Method 2: |delta| = {delta_methods:.2e}")
-print(f"  -> production uses '{VEC_B_METHOD}': <H>_obs = {exp_obs_side:+.6f}")
+    # Observable-side cross-check: Tr[B rho_noisy] with B = M^dag(A) must equal
+    # the state-side Tr[A rho_mitig] up to MPO truncation error in computing B.
+    # Computed via TN inner product (per-leg [0,2,1,3] swap on vec(B), then
+    # no-conjugation MPS-MPS contraction with vec(rho_noisy)).
+    # Obs-side: compute <H>_obs via BOTH builds of vec(B), report side by side.
+    exp_obs_direct = expect_B_rho_tn(vec_B_direct, vec_noisy, NQUBITS).real
+    exp_obs_mpo    = expect_B_rho_tn(vec_B_mpo,    vec_noisy, NQUBITS).real
+    delta_methods  = abs(exp_obs_direct - exp_obs_mpo)
+    exp_obs_side   = exp_obs_direct if VEC_B_METHOD == "direct" else exp_obs_mpo
+    delta_obs      = abs(exp_obs_side - exp_mitig)
+    print(f"Obs-side cross-check (DEPTH={DEPTH}):")
+    print(f"  Method 1 (direct):  <H>_obs = {exp_obs_direct:+.6f}, "
+          f"|delta vs <H>_state| = {abs(exp_obs_direct - exp_mitig):.2e}")
+    print(f"  Method 2 (MPO):     <H>_obs = {exp_obs_mpo:+.6f}, "
+          f"|delta vs <H>_state| = {abs(exp_obs_mpo - exp_mitig):.2e}")
+    print(f"  Method 1 vs Method 2: |delta| = {delta_methods:.2e}")
+    print(f"  -> production uses '{VEC_B_METHOD}': <H>_obs = {exp_obs_side:+.6f}")
 
 
-predicted_noisy = sum(ev * c * e_id for (c, _), ev, e_id
-                      in zip(OBSERVABLE, per_term_spl_ev, per_term_ideal))
-
+    predicted_noisy = sum(ev * c * e_id for (c, _), ev, e_id
+                          in zip(OBSERVABLE, per_term_spl_ev, per_term_ideal))
 
 # --- Single-qubit IC-POVM frame -------------------------------------------
 # Two frames are available, selected by POVM_KIND at the top of the file.
@@ -1175,72 +1182,73 @@ def eval_xi(BT_dual, ks):
     return out
 
 
-print("\nPaper-style per-shot TN shadow (polynomial-cost sequential MPS "
-      "sampling) ...")
-A_pi, R_env = build_povm_sampler(vec_noisy, NQUBITS)
-BT_dual_B = build_xi_kernel(vec_B, NQUBITS)   # mitigated:  B = M^dag(A)
-BT_dual_A = build_xi_kernel(vec_A, NQUBITS)   # raw:        A itself
-print(f"  Pre-computed sampler arrays (vec_rho bond <= {vec_noisy.max_bond()},"
-      f" vec_B bond <= {vec_B.max_bond()},"
-      f" vec_A bond <= {vec_A.max_bond()}).")
+if SINGLE_DEPTH_DIAGNOSTICS:
+    print("\nPaper-style per-shot TN shadow (polynomial-cost sequential MPS "
+          "sampling) ...")
+    A_pi, R_env = build_povm_sampler(vec_noisy, NQUBITS)
+    BT_dual_B = build_xi_kernel(vec_B, NQUBITS)   # mitigated:  B = M^dag(A)
+    BT_dual_A = build_xi_kernel(vec_A, NQUBITS)   # raw:        A itself
+    print(f"  Pre-computed sampler arrays (vec_rho bond <= {vec_noisy.max_bond()},"
+          f" vec_B bond <= {vec_B.max_bond()},"
+          f" vec_A bond <= {vec_A.max_bond()}).")
 
-# One shot set per trial, post-processed twice: against vec(A) for the raw
-# (unmitigated) estimate and against vec(B) for the TEM-mitigated one.  Both
-# arms therefore see identical shots, which is both what a hardware run does
-# and what makes their difference a paired comparison.
-paper_estimates = np.empty(N_TRIALS)
-raw_estimates   = np.empty(N_TRIALS)
-last_xi_shots = last_xi_raw = None
-for t in range(N_TRIALS):
-    ks_t          = sample_outcomes_tn(A_pi, R_env, NQUBITS, N_SHOTS, rng)
-    last_xi_raw   = eval_xi(BT_dual_A, ks_t)
-    last_xi_shots = eval_xi(BT_dual_B, ks_t)
-    raw_estimates[t]   = last_xi_raw.mean()
-    paper_estimates[t] = last_xi_shots.mean()
-paper_mean, paper_std = paper_estimates.mean(), paper_estimates.std(ddof=1)
-raw_mean,   raw_std   = raw_estimates.mean(),   raw_estimates.std(ddof=1)
-print(f"TN shadow estimators ({N_TRIALS} trials x {N_SHOTS} shots, shared shots):")
-print(f"  <H>_raw   = {raw_mean:+.6f} +/- {raw_std:.4f}    "
-      f"bias = {raw_mean - exp_ideal:+.4f}    "
-      f"(target exp_noisy = {exp_noisy:+.6f})")
-print(f"  <H>_paper = {paper_mean:+.6f} +/- {paper_std:.4f}    "
-      f"bias = {paper_mean - exp_ideal:+.4f}    "
-      f"(target exp_obs_side = {exp_obs_side:+.6f})")
+    # One shot set per trial, post-processed twice: against vec(A) for the raw
+    # (unmitigated) estimate and against vec(B) for the TEM-mitigated one.  Both
+    # arms therefore see identical shots, which is both what a hardware run does
+    # and what makes their difference a paired comparison.
+    paper_estimates = np.empty(N_TRIALS)
+    raw_estimates   = np.empty(N_TRIALS)
+    last_xi_shots = last_xi_raw = None
+    for t in range(N_TRIALS):
+        ks_t          = sample_outcomes_tn(A_pi, R_env, NQUBITS, N_SHOTS, rng)
+        last_xi_raw   = eval_xi(BT_dual_A, ks_t)
+        last_xi_shots = eval_xi(BT_dual_B, ks_t)
+        raw_estimates[t]   = last_xi_raw.mean()
+        paper_estimates[t] = last_xi_shots.mean()
+    paper_mean, paper_std = paper_estimates.mean(), paper_estimates.std(ddof=1)
+    raw_mean,   raw_std   = raw_estimates.mean(),   raw_estimates.std(ddof=1)
+    print(f"TN shadow estimators ({N_TRIALS} trials x {N_SHOTS} shots, shared shots):")
+    print(f"  <H>_raw   = {raw_mean:+.6f} +/- {raw_std:.4f}    "
+          f"bias = {raw_mean - exp_ideal:+.4f}    "
+          f"(target exp_noisy = {exp_noisy:+.6f})")
+    print(f"  <H>_paper = {paper_mean:+.6f} +/- {paper_std:.4f}    "
+          f"bias = {paper_mean - exp_ideal:+.4f}    "
+          f"(target exp_obs_side = {exp_obs_side:+.6f})")
 
-# Empirical per-shot shadow norms from the actual shots (paper's measurement-
-# overhead diagnostic, Appendix K).  Their ratio is the sampling overhead
-# gamma that TEM pays for unbiasedness.
-emp_shadow_norm     = last_xi_shots.std(ddof=1)
-emp_shadow_norm_raw = last_xi_raw.std(ddof=1)
-print(f"  empirical shadow norm sqrt(Var[xi]):  raw = {emp_shadow_norm_raw:.4f}, "
-      f"TEM = {emp_shadow_norm:.4f}")
-print(f"  => per-trial std on mean = {emp_shadow_norm / np.sqrt(N_SHOTS):.4f}  "
-      f"(observed across trials: {paper_std:.4f})")
-if emp_shadow_norm_raw > 0:
-    print(f"  => measurement overhead gamma = "
-          f"{emp_shadow_norm / emp_shadow_norm_raw:.3f}")
-
+    # Empirical per-shot shadow norms from the actual shots (paper's measurement-
+    # overhead diagnostic, Appendix K).  Their ratio is the sampling overhead
+    # gamma that TEM pays for unbiasedness.
+    emp_shadow_norm     = last_xi_shots.std(ddof=1)
+    emp_shadow_norm_raw = last_xi_raw.std(ddof=1)
+    print(f"  empirical shadow norm sqrt(Var[xi]):  raw = {emp_shadow_norm_raw:.4f}, "
+          f"TEM = {emp_shadow_norm:.4f}")
+    print(f"  => per-trial std on mean = {emp_shadow_norm / np.sqrt(N_SHOTS):.4f}  "
+          f"(observed across trials: {paper_std:.4f})")
+    if emp_shadow_norm_raw > 0:
+        print(f"  => measurement overhead gamma = "
+              f"{emp_shadow_norm / emp_shadow_norm_raw:.3f}")
 
 # ---------------------------------------------------------------------------
 # 8. Output and plot
 # ---------------------------------------------------------------------------
-print("\n" + "=" * 70)
-print(f"  <H = {OBSERVABLE_LABEL}>   (TN-only SPL TEM, "
-      f"compress bond <= {COMPRESS_BOND})")
-print("=" * 70)
-per_term_str = ", ".join(
-    f"<{ps[min(OBS_SUPPORT):max(OBS_SUPPORT)+1]}>={e:+.4f}"
-    for (_, ps), e in zip(OBS_PAULI_TERMS, per_term_ideal))
-print(f"  ideal           : {exp_ideal:+.6f}    ({per_term_str})")
-print(f"  noisy (vec MPS) : {exp_noisy:+.6f}    bias = {exp_noisy - exp_ideal:+.4f}")
-print(f"  TEM (M-map TN)  : {exp_mitig:+.6f}    bias = {exp_mitig - exp_ideal:+.4f}")
-print(f"  shadow raw      : {raw_mean:+.6f} +/- {raw_std:.4f}    "
-      f"bias = {raw_mean - exp_ideal:+.4f}")
-print(f"  shadow + B (TN) : {paper_mean:+.6f} +/- {paper_std:.4f}    "
-      f"bias = {paper_mean - exp_ideal:+.4f}    [paper Appendix D 3]")
-print("=" * 70)
-print(f"  PTM cross-check (DEPTH=1 noise): predicted noisy = {predicted_noisy:+.6f}, "
-      f"TN noisy = {exp_noisy:+.6f}, |delta| = {abs(predicted_noisy-exp_noisy):.2e}")
+if SINGLE_DEPTH_DIAGNOSTICS:
+    print("\n" + "=" * 70)
+    print(f"  <H = {OBSERVABLE_LABEL}>   (TN-only SPL TEM, "
+          f"compress bond <= {COMPRESS_BOND})")
+    print("=" * 70)
+    per_term_str = ", ".join(
+        f"<{ps[min(OBS_SUPPORT):max(OBS_SUPPORT)+1]}>={e:+.4f}"
+        for (_, ps), e in zip(OBS_PAULI_TERMS, per_term_ideal))
+    print(f"  ideal           : {exp_ideal:+.6f}    ({per_term_str})")
+    print(f"  noisy (vec MPS) : {exp_noisy:+.6f}    bias = {exp_noisy - exp_ideal:+.4f}")
+    print(f"  TEM (M-map TN)  : {exp_mitig:+.6f}    bias = {exp_mitig - exp_ideal:+.4f}")
+    print(f"  shadow raw      : {raw_mean:+.6f} +/- {raw_std:.4f}    "
+          f"bias = {raw_mean - exp_ideal:+.4f}")
+    print(f"  shadow + B (TN) : {paper_mean:+.6f} +/- {paper_std:.4f}    "
+          f"bias = {paper_mean - exp_ideal:+.4f}    [paper Appendix D 3]")
+    print("=" * 70)
+    print(f"  PTM cross-check (DEPTH=1 noise): predicted noisy = {predicted_noisy:+.6f}, "
+          f"TN noisy = {exp_noisy:+.6f}, |delta| = {abs(predicted_noisy-exp_noisy):.2e}")
 
 # ---------------------------------------------------------------------------
 # 9. Fig. 3b / 3c: observable dynamics versus Trotter step
@@ -1274,8 +1282,8 @@ if CIRCUIT != "tfim":
     print("\n[skip] the Trotter sweep is only meaningful for CIRCUIT='tfim'")
     TROTTER_GRID = []
 
-sweep = {k: [] for k in ("t", "ideal", "noisy", "mitig", "obs",
-                         "err_raw", "err_tem", "overhead", "tr", "bond_B")}
+sweep = {k: [] for k in ("t", "ideal", "noisy", "obs", "err_raw", "err_tem",
+                         "overhead", "tr", "bond_B", "bond_M")}
 
 _state_noisy = vec_zero_state_mps(NQUBITS)
 _state_ideal = vec_zero_state_mps(NQUBITS)
@@ -1293,10 +1301,19 @@ for _t in TROTTER_GRID:
 
     _e_ideal = expect_B_rho_tn(vec_A, _state_ideal, NQUBITS).real
     _e_noisy = expect_B_rho_tn(vec_A, _state_noisy, NQUBITS).real
-    _vB      = apply_M_dagger(vec_A, _layers_t, NQUBITS, COMPRESS_BOND)
+    # B = M^dag(A).  The "mpo" route builds M^dag as a standalone MPO by the
+    # paper's middle-out recursion (App. G) and then applies it, which is the
+    # construction the paper describes; "direct" instead pushes M^dag's
+    # factors through vec(A) one at a time.
+    if VEC_B_METHOD == "mpo":
+        _Mdag = build_M_dag_mpo(_layers_t, NQUBITS, COMPRESS_BOND)
+        _vB   = _Mdag.apply(vec_A)
+        _vB.compress(max_bond=COMPRESS_BOND)
+        _mbond = _Mdag.max_bond()
+    else:
+        _vB    = apply_M_dagger(vec_A, _layers_t, NQUBITS, COMPRESS_BOND)
+        _mbond = None
     _e_obs   = expect_B_rho_tn(_vB, _state_noisy, NQUBITS).real
-    _vm      = mitigate_state(_state_noisy, _layers_t, NQUBITS, COMPRESS_BOND)
-    _e_mit   = expect_B_rho_tn(vec_A, _vm, NQUBITS).real
     _tr      = expect_B_rho_tn(vec_I_mps, _state_noisy, NQUBITS).real
 
     # per-shot variances -> analytic error bars at PAPER_SHOTS
@@ -1308,15 +1325,15 @@ for _t in TROTTER_GRID:
     _err_tem = _v_tem / np.sqrt(PAPER_SHOTS)
 
     for _k, _v in (("t", _t), ("ideal", _e_ideal), ("noisy", _e_noisy),
-                   ("mitig", _e_mit), ("obs", _e_obs), ("err_raw", _err_raw),
-                   ("err_tem", _err_tem),
+                   ("obs", _e_obs), ("err_raw", _err_raw), ("err_tem", _err_tem),
                    ("overhead", _err_tem / _err_raw if _err_raw > 0 else np.nan),
-                   ("tr", _tr), ("bond_B", _vB.max_bond())):
+                   ("tr", _tr), ("bond_B", _vB.max_bond()), ("bond_M", _mbond)):
         sweep[_k].append(_v)
     print(f"  step {_t:>2}: ideal {_e_ideal:+.6f}  noisy {_e_noisy:+.6f}  "
           f"TEM {_e_obs:+.6f} +/- {_err_tem:.2e}  gamma {sweep['overhead'][-1]:6.2f}  "
-          f"Tr {_tr:.5f}  |B| {_vB.max_bond():>4}  [{time.perf_counter()-_t0:.0f}s]",
-          flush=True)
+          f"Tr {_tr:.5f}  |B| {_vB.max_bond():>4}"
+          + (f"  |M| {_mbond:>4}" if _mbond else "")
+          + f"  [{time.perf_counter()-_t0:.0f}s]", flush=True)
     if abs(_tr - 1.0) > 1e-3:
         print(f"     ** Tr[rho] off by {abs(_tr-1):.1e}: chi = {COMPRESS_BOND} "
               f"is too small at this depth; values above are truncation error.")
