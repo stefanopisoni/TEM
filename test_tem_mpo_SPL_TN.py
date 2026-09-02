@@ -1287,6 +1287,16 @@ sweep = {k: [] for k in ("t", "ideal", "noisy", "obs", "err_raw", "err_tem",
 
 _state_noisy = vec_zero_state_mps(NQUBITS)
 _state_ideal = vec_zero_state_mps(NQUBITS)
+
+# t = 0: no gates and no noise, so exact, unmitigated and mitigated all equal
+# <A> on |0...0>.  Including it anchors the decay -- without it the plot starts
+# mid-fall and the dynamic range is hard to read.
+if TROTTER_GRID:
+    _a0 = expect_B_rho_tn(vec_A, vec_zero_state_mps(NQUBITS), NQUBITS).real
+    for _k, _v in (("t", 0), ("ideal", _a0), ("noisy", _a0), ("obs", _a0),
+                   ("err_raw", 0.0), ("err_tem", 0.0), ("overhead", np.nan),
+                   ("tr", 1.0), ("bond_B", 1), ("bond_M", None)):
+        sweep[_k].append(_v)
 print(f"\nTrotter sweep: steps {TROTTER_GRID}, chi = {COMPRESS_BOND}, "
       f"error bars at S = {PAPER_SHOTS:,}")
 for _t in TROTTER_GRID:
@@ -1353,6 +1363,12 @@ if TROTTER_GRID:
                  color="#0ea5e9", lw=1.5, ms=5, capsize=3,
                  label=f"TEM  (S = {PAPER_SHOTS:,})")
     axb.axhline(0.0, color="grey", lw=0.6, alpha=0.5)
+    # The parity spans ~1 at t=0 down to ~1e-4, so a linear axis collapses
+    # every step but the revival onto zero.  symlog keeps both visible and
+    # still shows sign changes.
+    _finite = [abs(v) for v in sweep["obs"] if v and np.isfinite(v)]
+    axb.set_yscale("symlog",
+                   linthresh=max(1e-6, min(_finite) if _finite else 1e-3))
     axb.set_ylabel(rf"$\langle {OBSERVABLE_LABEL[1:-1]} \rangle$")
     axb.set_title(f"TFIM Trotter dynamics, n = {NQUBITS}, "
                   f"h = {TFIM_H}, J = {TFIM_J}, $\delta t$ = {TFIM_DT}, "
@@ -1369,8 +1385,15 @@ if TROTTER_GRID:
     axc.legend(fontsize=9)
 
     plt.tight_layout()
-    _fname = (f"TEM_fig3_{obs_name}_N{NQUBITS}_T{max(TROTTER_GRID)}"
-              f"_chi{COMPRESS_BOND}_{VEC_B_METHOD}.pdf")
-    plt.savefig(_fname, dpi=300)
-    print(f"\nSaved Fig. 3b/3c-style plot to {_fname}")
+    _stem = (f"TEM_fig3_{obs_name}_N{NQUBITS}_T{max(TROTTER_GRID)}"
+             f"_chi{COMPRESS_BOND}_{VEC_B_METHOD}")
+    plt.savefig(_stem + ".pdf", dpi=300)
+    # Cache the sweep so the figure can be restyled without re-running: at
+    # chi=400 the five points cost ~33 min, almost all of it in M^dag.
+    np.savez(_stem + ".npz",
+             **{k: np.asarray([np.nan if v is None else v for v in vals],
+                              dtype=float)
+                for k, vals in sweep.items()})
+    print(f"\nSaved Fig. 3b/3c-style plot to {_stem}.pdf")
+    print(f"Saved sweep data to {_stem}.npz")
 
