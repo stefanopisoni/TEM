@@ -1459,6 +1459,13 @@ if CIRCUIT != "tfim":
     print("\n[skip] the Trotter sweep is only meaningful for CIRCUIT='tfim'")
     TROTTER_GRID = []
 
+# Everything above this point is cheap setup that an analysis script may want
+# (LAYERS, the SPL generators, the frame, vec(A), and every function).  Only
+# the sweep below is expensive, so importing with TEM_IMPORT_ONLY=1 gives a
+# module rather than a 45-minute run.
+if os.environ.get("TEM_IMPORT_ONLY") == "1":
+    TROTTER_GRID = []
+
 sweep = {k: [] for k in ("t", "ideal", "noisy", "obs", "err_raw", "err_tem",
                          "overhead", "tr", "bond_B", "bond_M")}
 pauli_diag = []      # one report_pauli_weight dict per Trotter step
@@ -1522,10 +1529,11 @@ for _t in TROTTER_GRID:
 
     if CACHE_VEC_B:
         os.makedirs("cache", exist_ok=True)
-        np.savez_compressed(
-            f"cache/vecB_N{NQUBITS}_chi{COMPRESS_BOND}_t{_t}.npz",
-            **{f"s{_q}": _a for _q, _a
-               in enumerate(mps_to_lrp_arrays(_vB, NQUBITS))})
+        for _tag, _obj in (("vecB", _vB), ("rho", _state_noisy)):
+            np.savez_compressed(
+                f"cache/{_tag}_N{NQUBITS}_chi{COMPRESS_BOND}_t{_t}.npz",
+                **{f"s{_q}": _a for _q, _a
+                   in enumerate(mps_to_lrp_arrays(_obj, NQUBITS))})
 
     if PAULI_WEIGHT_READOUT and POVM_KIND == "pauli":
         _pwd = report_pauli_weight(_vB, _state_noisy, NQUBITS, _frame)
