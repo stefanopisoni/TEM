@@ -1344,6 +1344,15 @@ N_VAR_SHOTS   = 100_000          # only for the optional sampled cross-check
 # a three-layer TN (vec(rho) with two copies of vec(B)).  Not yet implemented.
 SUBLAYERS_PER_STEP = 4
 
+# A single fixed frame cannot stay optimal: B = M^dag(A) acquires more x/y
+# weight at every layer, so the p that minimises Var[xi] drifts upward with
+# depth.  With exact_xi_moments the variance is cheap, so the frame can be
+# re-chosen per step by direct search -- a few seconds against the minutes
+# build_M_dag_mpo costs.  Set False to hold PAULI_BASIS_PROBS fixed.
+OPTIMISE_FRAME_PER_STEP = True
+FRAME_GRID = (0.002, 0.005, 0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.15,
+              0.2, 0.25, 1.0 / 3.0)
+
 if CIRCUIT != "tfim":
     print("\n[skip] the Trotter sweep is only meaningful for CIRCUIT='tfim'")
     TROTTER_GRID = []
@@ -1395,6 +1404,23 @@ for _t in TROTTER_GRID:
     # Per-shot variances -> error bars at PAPER_SHOTS.  Both moments are
     # contracted exactly (exact_xi_moments); sampling them is hopeless under a
     # biased frame because sum(xi^2) is carried by unobservably rare shots.
+    if POVM_KIND == "pauli" and OPTIMISE_FRAME_PER_STEP:
+        _best = None
+        for _p in FRAME_GRID:
+            PI, DUAL = build_povm_frame("pauli", (_p, _p, 1.0 - 2.0 * _p))
+            N_OUTCOMES = len(PI)
+            _api, _ = build_povm_sampler(_state_noisy, NQUBITS)
+            _q1, _q2 = exact_xi_moments(_api,
+                                        build_xi_kernel(_vB, NQUBITS), NQUBITS)
+            _sd = np.sqrt(max(_q2.real - _q1.real ** 2, 0.0))
+            if _best is None or _sd < _best[1]:
+                _best = ((_p, _p, 1.0 - 2.0 * _p), _sd)
+        PI, DUAL = build_povm_frame("pauli", _best[0])
+        N_OUTCOMES = len(PI)
+        _frame = _best[0]
+    else:
+        _frame = PAULI_BASIS_PROBS if POVM_KIND == "pauli" else "sic"
+
     _Api, _R  = build_povm_sampler(_state_noisy, NQUBITS)
     _m1A, _m2A = exact_xi_moments(_Api, build_xi_kernel(vec_A, NQUBITS), NQUBITS)
     _m1B, _m2B = exact_xi_moments(_Api, build_xi_kernel(_vB,   NQUBITS), NQUBITS)
@@ -1421,6 +1447,7 @@ for _t in TROTTER_GRID:
           f"TEM {_e_obs:+.6f} +/- {_err_tem:.2e}  gamma {sweep['overhead'][-1]:6.2f}  "
           f"Tr {_tr:.5f}  |B| {_vB.max_bond():>4}"
           + (f"  |M| {_mbond:>4}" if _mbond else "")
+          + (f"  p={_frame[0]:.3f}" if isinstance(_frame, tuple) else "")
           + f"  [{time.perf_counter()-_t0:.0f}s]", flush=True)
     if abs(_tr - 1.0) > 1e-3:
         print(f"     ** Tr[rho] off by {abs(_tr-1):.1e}: chi = {COMPRESS_BOND} "
