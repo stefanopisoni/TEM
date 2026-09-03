@@ -72,7 +72,18 @@ SINGLE_DEPTH_DIAGNOSTICS = False
 # heavy-weight observable such as Z^{otimes 10} statistically affordable.
 # See build_povm_frame below.  Paper Fig. 3 uses (0.001, 0.001, 0.998).
 POVM_KIND = "pauli"                       # "sic" | "pauli"
-PAULI_BASIS_PROBS = (0.001, 0.001, 0.998)  # (p_x, p_y, p_z); must sum to 1
+# The paper's Fig. 3 uses (0.001, 0.001, 0.998), matched to the Z-weight of
+# O = Z^{otimes 10}.  That is optimal only while B = M^dag(A) stays Z-diagonal,
+# which holds at Trotter step 1 and fails immediately after: every x/y factor
+# M^dag puts into B is weighted by 1/p_x = 1000.  Scanning the frame with the
+# exact variance (exact_xi_moments) on this circuit gives, for the error on
+# <O> at S = 3e6:
+#     step 2:  (.001,.001,.998) 73.0   (.01,..) 1.2e-2  (.05,.05,.90) 1.8e-3   sic 0.20
+#     step 3:  (.001,.001,.998) 3.1e4  (.01,..) 4.7e-1  (.05,.05,.90) 3.6e-3   sic 0.13
+# so (0.05, 0.05, 0.90) is the default here -- four orders of magnitude better
+# than the paper's value beyond depth 1, and its overhead tracks the
+# sqrt(gamma_PEC) scaling law (1.85 vs 1.71 at step 2, 3.71 vs 2.24 at step 3).
+PAULI_BASIS_PROBS = (0.05, 0.05, 0.90)     # (p_x, p_y, p_z); must sum to 1
 
 rng = np.random.default_rng(SEED)
 
@@ -1109,6 +1120,49 @@ def build_xi_kernel(vec_B, n):
     return [np.einsum('lrp,kp->klr', A, M) for A in arrays]
 
 
+def exact_xi_moments(A_pi, BT_dual, n):
+    """Exact E[xi] and E[xi^2] of the per-shot estimator, by TN contraction.
+
+    The per-shot scalar is xi_k = Tr[B D_k] and the outcome probability is
+    p(k) = Tr[rho PI_k]; both factorise over sites, with the per-site, per-
+    outcome factors being exactly the arrays the sampler and the xi-kernel
+    already precompute -- A_pi[q][k] and BT_dual[q][k].  Hence
+
+        E[xi]   = sum_k p(k) xi_k       -> vec(rho) with ONE copy of vec(B)
+        E[xi^2] = sum_k p(k) xi_k^2     -> vec(rho) with TWO copies of vec(B)
+
+    contracted left to right, summing the outcome index at each site.  Keeping
+    k explicit (N_OUTCOMES values) avoids ever forming the joint (4,4,4)
+    site tensor densely.
+
+    This replaces sampling the variance.  Under a strongly biased Pauli frame
+    sum(xi^2) is dominated by a handful of rare high-weight shots, so the
+    sampled variance needs impractically many shots to converge; this is exact.
+
+    E[xi] must equal Tr[B rho] by the frame condition sum_k p(k) D_k = rho,
+    which is a free correctness check on the whole construction.
+
+    Cost ~ n * N_OUTCOMES * D_rho * D_B^2 * max(D_rho, D_B).
+    Returns (E[xi], E[xi^2]) as complex.
+    """
+    K = A_pi[0].shape[0]
+    E1 = np.ones((1, 1), dtype=complex)        # (l_rho, l_B)
+    E2 = np.ones((1, 1, 1), dtype=complex)     # (l_rho, l_B1, l_B2)
+    for q in range(n):
+        Ap, Bp = A_pi[q], BT_dual[q]           # (K, l, r) each
+        acc1 = np.zeros((Ap.shape[2], Bp.shape[2]), dtype=complex)
+        acc2 = np.zeros((Ap.shape[2], Bp.shape[2], Bp.shape[2]), dtype=complex)
+        for k in range(K):
+            a, b = Ap[k], Bp[k]
+            t1 = np.tensordot(E1, a, axes=([0], [0]))       # (l_B, r_rho)
+            acc1 += np.tensordot(t1, b, axes=([0], [0]))    # (r_rho, r_B)
+            t2 = np.tensordot(E2, a, axes=([0], [0]))       # (l_B1, l_B2, r_rho)
+            t2 = np.tensordot(t2, b, axes=([0], [0]))       # (l_B2, r_rho, r_B1)
+            acc2 += np.tensordot(t2, b, axes=([0], [0]))    # (r_rho, r_B1, r_B2)
+        E1, E2 = acc1, acc2
+    return complex(E1[0, 0]), complex(E2[0, 0, 0])
+
+
 def sample_outcomes_tn(A_pi, R, n, n_shots, rng):
     """Sequential conditional IC-POVM sampling off the vec(rho) MPS.
 
@@ -1275,7 +1329,7 @@ if SINGLE_DEPTH_DIAGNOSTICS:
 
 TROTTER_GRID  = list(range(1, N_TROTTER + 1))
 PAPER_SHOTS   = 300 * 10_000     # paper Fig. 3: 300 circuits x 10^4 shots
-N_VAR_SHOTS   = 100_000          # shots used only to estimate Var[xi]
+N_VAR_SHOTS   = 100_000          # only for the optional sampled cross-check
 # WARNING on the analytic error bar.  sqrt(Var[xi]/S) is only as good as the
 # estimate of Var[xi], and under a strongly biased Pauli frame xi is violently
 # heavy-tailed: a shot in which some qubit lands in the rare x/y basis carries
@@ -1338,24 +1392,25 @@ for _t in TROTTER_GRID:
     _e_obs   = expect_B_rho_tn(_vB, _state_noisy, NQUBITS).real
     _tr      = expect_B_rho_tn(vec_I_mps, _state_noisy, NQUBITS).real
 
-    # per-shot variances -> analytic error bars at PAPER_SHOTS
-    _Api, _R = build_povm_sampler(_state_noisy, NQUBITS)
-    _ks      = sample_outcomes_tn(_Api, _R, NQUBITS, N_VAR_SHOTS, rng)
-    _xi_raw  = eval_xi(build_xi_kernel(vec_A, NQUBITS), _ks)
-    _xi_tem  = eval_xi(build_xi_kernel(_vB,   NQUBITS), _ks)
-    _v_raw   = _xi_raw.std(ddof=1)
-    _v_tem   = _xi_tem.std(ddof=1)
+    # Per-shot variances -> error bars at PAPER_SHOTS.  Both moments are
+    # contracted exactly (exact_xi_moments); sampling them is hopeless under a
+    # biased frame because sum(xi^2) is carried by unobservably rare shots.
+    _Api, _R  = build_povm_sampler(_state_noisy, NQUBITS)
+    _m1A, _m2A = exact_xi_moments(_Api, build_xi_kernel(vec_A, NQUBITS), NQUBITS)
+    _m1B, _m2B = exact_xi_moments(_Api, build_xi_kernel(_vB,   NQUBITS), NQUBITS)
+    _v_raw   = np.sqrt(max(_m2A.real - _m1A.real ** 2, 0.0))
+    _v_tem   = np.sqrt(max(_m2B.real - _m1B.real ** 2, 0.0))
     _err_raw = _v_raw / np.sqrt(PAPER_SHOTS)
     _err_tem = _v_tem / np.sqrt(PAPER_SHOTS)
-    # How concentrated is sum(xi^2)?  If a handful of shots dominate it, the
-    # sampled variance -- and hence the error bar -- is not trustworthy.
-    _sq   = np.sort(_xi_tem ** 2)[::-1]
-    _top  = _sq[:10].sum() / _sq.sum() if _sq.sum() > 0 else 0.0
-    if _top > 0.5:
-        print(f"     ** top 10 of {N_VAR_SHOTS} shots carry {100*_top:.0f}% of "
-              f"sum(xi^2): Var[xi] is dominated by rare events, so the error "
-              f"bar\n        at this step is unreliable.  Raise N_VAR_SHOTS or "
-              f"use a less biased POVM.")
+    # Free correctness check: E[xi] must equal Tr[B rho] by the frame condition.
+    _dchk = abs(_m1B.real - _e_obs)
+    if _dchk > 1e-8 * max(1.0, abs(_e_obs)):
+        print(f"     ** E[xi] {_m1B.real:+.9f} != Tr[B rho] {_e_obs:+.9f} "
+              f"(|d| {_dchk:.1e}) -- frame or contraction inconsistent")
+    if _err_tem > abs(_e_obs):
+        print(f"     ** error bar {_err_tem:.3g} exceeds the value itself "
+              f"({_e_obs:+.3g}): at S = {PAPER_SHOTS:,} this frame cannot "
+              f"resolve\n        the observable at this depth.")
 
     for _k, _v in (("t", _t), ("ideal", _e_ideal), ("noisy", _e_noisy),
                    ("obs", _e_obs), ("err_raw", _err_raw), ("err_tem", _err_tem),
