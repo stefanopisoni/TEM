@@ -10,12 +10,16 @@ materialised; cost ~ n * (D^2 * bond_MPO * 4)^2.
 Cross-checked against the dense reference in test_tem_mpo_SPL.py.
 """
 
+import math
+import os
 import time
 
 import numpy as np
 import matplotlib.pyplot as plt
 
 import quimb.tensor as qtn
+
+import pauli_weight as pw
 
 
 # ---------------------------------------------------------------------------
@@ -1353,12 +1357,111 @@ OPTIMISE_FRAME_PER_STEP = True
 FRAME_GRID = (0.002, 0.005, 0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.15,
               0.2, 0.25, 1.0 / 3.0)
 
+# Read B out in the Pauli basis at every step (see pauli_weight.py).  The
+# question this answers: our exact Var[xi] under the paper's own frame is
+# astronomical where the paper reports a small overhead, and the two candidate
+# explanations -- B genuinely carries x/y-heavy Pauli weight (structural, so
+# the paper's frame cannot work either), or our M^dag is polluted by bond
+# truncation -- are distinguished by where |c_P|^2 actually sits.  The readout
+# is a handful of transfer sweeps over vec(B), i.e. free next to build_M_dag_mpo.
+PAULI_WEIGHT_READOUT = True
+PAPER_FRAME = (0.001, 0.001, 0.998)     # the frame Fig. 3 of the paper uses
+PAPER_Q = 300                            # basis configurations behind Eq. (B.3)
+CACHE_VEC_B = True                       # dump vec(B) per step for re-analysis
+
+def exact_sd(frame, vec_B, vec_rho, n):
+    """std[xi] of the per-shot shadow estimator under a randomised-Pauli frame.
+
+    Rebinds the module-level frame globals that build_povm_sampler and
+    build_xi_kernel read, so callers that care must set them back afterwards.
+    """
+    global PI, DUAL, N_OUTCOMES
+    PI, DUAL = build_povm_frame("pauli", frame)
+    N_OUTCOMES = len(PI)
+    api, _ = build_povm_sampler(vec_rho, n)
+    q1, q2 = exact_xi_moments(api, build_xi_kernel(vec_B, n), n)
+    return float(np.sqrt(max(q2.real - q1.real ** 2, 0.0)))
+
+
+def report_pauli_weight(vec_B, vec_rho, n, tuned_frame, top=6):
+    """Print where B keeps its Pauli weight, and what that implies for the
+    shadow variance.  Returns a dict of the scalars, for caching.
+
+    The shadow norm sum_P |c_P|^2 prod_{q in supp} 1/p_{P_q} is the *state-
+    independent* part of E[xi^2]; the exact variance we already contract adds
+    rho-dependent cross terms.  Printing both separates "B is intrinsically
+    expensive under this frame" from "this particular rho makes it expensive".
+    """
+    cP = pw.to_pauli_arrays(mps_to_lrp_arrays(vec_B, n))
+    tot = pw.total_weight(cP)
+    im2, im_frac = pw.hermiticity_defect(cP)
+    s_xy = pw.weight_spectrum(cP, "XY")
+    s_all = pw.weight_spectrum(cP, "XYZ")
+    sh_xy = pw.shadow_spectrum(cP, PAPER_FRAME, "XY")
+    sn_paper = pw.shadow_norm_sq(cP, PAPER_FRAME)
+    sn_tuned = pw.shadow_norm_sq(cP, tuned_frame)
+    p_opt, sn_opt = pw.optimal_symmetric_frame(cP)
+
+    def _spec(s, norm):
+        # print every weight that carries a non-negligible share, not the
+        # leading few: B = M^dag(Z^{otimes 10}) keeps its support-weight mass
+        # at w = n, and its *variance* at high x/y weight.
+        return "  ".join(f"{w}:{v / norm:.1e}" for w, v in enumerate(s)
+                         if abs(v / norm) > 1e-6)
+
+    print(f"     B Pauli readout: sum|c_P|^2 = {tot:.6e}   "
+          f"non-Hermitian fraction {im_frac:.1e}")
+    print(f"        |c|^2 by xy-weight   {_spec(s_xy, tot)}")
+    print(f"        |c|^2 by supp-weight {_spec(s_all, tot)}")
+    print(f"        variance by xy-weight (paper frame) {_spec(sh_xy, sn_paper)}")
+    print(f"        shadow ||B||^2:  paper p=1e-3 {sn_paper:.4e}   "
+          f"tuned p={tuned_frame[0]:.3f} {sn_tuned:.4e}   "
+          f"opt p={p_opt:.4f} {sn_opt:.4e}")
+    sd_paper = exact_sd(PAPER_FRAME, vec_B, vec_rho, n)
+    print(f"        exact std[xi]:   paper {sd_paper:.4e}  "
+          f"(shadow/exact^2 = {sn_paper / max(sd_paper ** 2, 1e-300):.3f})")
+
+    # What a Q-configuration protocol can actually observe.
+    #
+    # The paper's Eq. (B.3) estimates the error empirically from Q = 300 fixed
+    # basis configurations x M = 10^4 shots.  With p_x = p_y = 0.001 a drawn
+    # configuration has k x/y letters with probability C(n,k) (2e-3)^k
+    # (0.998)^(n-k), so 300 draws yield ~6 configurations with one x/y letter
+    # and essentially never more than two.  A Pauli string of x/y weight w only
+    # contributes to E[xi^2] through configurations carrying x/y on its whole
+    # x/y support, so a run that never draws such a configuration is blind to
+    # every string above that weight -- and it is exactly those strings that
+    # carry the variance (the mass falls ~x0.01 per weight while 1/p_a^w grows
+    # x1000).  Truncating the shadow spectrum at K therefore reproduces what
+    # the empirical estimator reports, and comparing it against the full sum
+    # says by how much Eq. (B.3) under-reports at this depth.
+    cA = pw.to_pauli_arrays(mps_to_lrp_arrays(vec_A, n))
+    m2_raw = pw.shadow_norm_sq(cA, PAPER_FRAME)
+    cum = np.cumsum(sh_xy)
+    p_xy = PAPER_FRAME[0] + PAPER_FRAME[1]
+    n_cfg = [math.comb(n, k) * p_xy ** k * (1 - p_xy) ** (n - k) * PAPER_Q
+             for k in range(len(cum))]
+    k_vis = max(k for k in range(len(cum)) if n_cfg[k] >= 1.0)
+    ovh_vis = np.sqrt(cum[k_vis] / m2_raw)
+    ovh_true = np.sqrt(cum[-1] / m2_raw)
+    print(f"        Q={PAPER_Q} protocol reaches xy-count {k_vis} "
+          f"(E[#cfgs] = {n_cfg[k_vis]:.2f}; next K has {n_cfg[k_vis+1]:.1e})")
+    print(f"        overhead:  Eq.(B.3) would report {ovh_vis:8.2f}   "
+          f"true {ovh_true:.3e}   under-report x{ovh_true / ovh_vis:.2e}")
+    return {"tot": tot, "im_frac": im_frac, "spec_xy": s_xy, "spec_all": s_all,
+            "shadow_xy": sh_xy, "k_vis": k_vis, "ovh_vis": ovh_vis,
+            "ovh_true": ovh_true, "m2_raw": m2_raw,
+            "sn_paper": sn_paper, "sn_tuned": sn_tuned, "p_opt": p_opt,
+            "sn_opt": sn_opt, "sd_paper": sd_paper}
+
+
 if CIRCUIT != "tfim":
     print("\n[skip] the Trotter sweep is only meaningful for CIRCUIT='tfim'")
     TROTTER_GRID = []
 
 sweep = {k: [] for k in ("t", "ideal", "noisy", "obs", "err_raw", "err_tem",
                          "overhead", "tr", "bond_B", "bond_M")}
+pauli_diag = []      # one report_pauli_weight dict per Trotter step
 
 _state_noisy = vec_zero_state_mps(NQUBITS)
 _state_ideal = vec_zero_state_mps(NQUBITS)
@@ -1407,19 +1510,31 @@ for _t in TROTTER_GRID:
     if POVM_KIND == "pauli" and OPTIMISE_FRAME_PER_STEP:
         _best = None
         for _p in FRAME_GRID:
-            PI, DUAL = build_povm_frame("pauli", (_p, _p, 1.0 - 2.0 * _p))
-            N_OUTCOMES = len(PI)
-            _api, _ = build_povm_sampler(_state_noisy, NQUBITS)
-            _q1, _q2 = exact_xi_moments(_api,
-                                        build_xi_kernel(_vB, NQUBITS), NQUBITS)
-            _sd = np.sqrt(max(_q2.real - _q1.real ** 2, 0.0))
+            _fr = (_p, _p, 1.0 - 2.0 * _p)
+            _sd = exact_sd(_fr, _vB, _state_noisy, NQUBITS)
             if _best is None or _sd < _best[1]:
-                _best = ((_p, _p, 1.0 - 2.0 * _p), _sd)
+                _best = (_fr, _sd)
         PI, DUAL = build_povm_frame("pauli", _best[0])
         N_OUTCOMES = len(PI)
         _frame = _best[0]
     else:
         _frame = PAULI_BASIS_PROBS if POVM_KIND == "pauli" else "sic"
+
+    if CACHE_VEC_B:
+        os.makedirs("cache", exist_ok=True)
+        np.savez_compressed(
+            f"cache/vecB_N{NQUBITS}_chi{COMPRESS_BOND}_t{_t}.npz",
+            **{f"s{_q}": _a for _q, _a
+               in enumerate(mps_to_lrp_arrays(_vB, NQUBITS))})
+
+    if PAULI_WEIGHT_READOUT and POVM_KIND == "pauli":
+        _pwd = report_pauli_weight(_vB, _state_noisy, NQUBITS, _frame)
+        pauli_diag.append(_pwd)
+        # report_pauli_weight evaluates the paper frame, which leaves the frame
+        # globals pointing at it; restore the frame this step actually uses
+        # before the moments below are contracted.
+        PI, DUAL = build_povm_frame("pauli", _frame)
+        N_OUTCOMES = len(PI)
 
     _Api, _R  = build_povm_sampler(_state_noisy, NQUBITS)
     _m1A, _m2A = exact_xi_moments(_Api, build_xi_kernel(vec_A, NQUBITS), NQUBITS)
@@ -1507,6 +1622,19 @@ if TROTTER_GRID:
              **{k: np.asarray([np.nan if v is None else v for v in vals],
                               dtype=float)
                 for k, vals in sweep.items()})
+    if pauli_diag:
+        _nw = max(len(d["spec_xy"]) for d in pauli_diag)
+        _nw = max(_nw, max(len(d["shadow_xy"]) for d in pauli_diag))
+        np.savez(_stem + "_pauli.npz",
+                 t=np.asarray(sweep["t"][1:], dtype=float),
+                 **{k: np.asarray([d[k] for d in pauli_diag], dtype=float)
+                    for k in ("tot", "im_frac", "sn_paper", "sn_tuned",
+                              "p_opt", "sn_opt", "sd_paper", "k_vis",
+                              "ovh_vis", "ovh_true", "m2_raw")},
+                 **{k: np.stack([np.pad(d[k], (0, _nw - len(d[k])))
+                                 for d in pauli_diag])
+                    for k in ("spec_xy", "spec_all", "shadow_xy")})
+        print(f"Saved Pauli-weight readout to {_stem}_pauli.npz")
     print(f"\nSaved Fig. 3b/3c-style plot to {_stem}.pdf")
     print(f"Saved sweep data to {_stem}.npz")
 
