@@ -81,6 +81,18 @@ for t in range(1, max(STEPS) + 1):
     print()
 
 if rows:
-    np.savez(f"B3_study_N{N}_chi{CHI}.npz",
-             **{k: np.array([r[k] for r in rows], dtype=float) for k in rows[0]})
-    print(f"Saved B3_study_N{N}_chi{CHI}.npz")
+    # Merge with any steps computed by an earlier invocation: each step costs
+    # tens of conditional contractions at bond 400, so results accumulate
+    # across runs rather than being recomputed.
+    out = f"B3_study_N{N}_chi{CHI}.npz"
+    merged = {r["t"]: r for r in rows}
+    if os.path.exists(out):
+        prev = np.load(out)
+        for i, ti in enumerate(prev["t"]):
+            merged.setdefault(float(ti),
+                              {k: float(prev[k][i]) for k in prev.files})
+    keys = list(rows[0])
+    ts = sorted(merged)
+    np.savez(out, **{k: np.array([merged[ti][k] for ti in ts], dtype=float)
+                     for k in keys})
+    print(f"Saved {out}  (steps {[int(x) for x in ts]})")
