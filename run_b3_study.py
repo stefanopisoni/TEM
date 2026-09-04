@@ -35,7 +35,7 @@ for t in range(1, max(STEPS) + 1):
         state = tem.apply_noise_sweep(state, L["gens"], N, CHI)
     if t not in STEPS:
         continue
-    path = f"cache/vecB_N{N}_chi{CHI}_t{t}.npz"
+    path = f"cache/vecB_N{N}_chi{CHI}_{tem.REPRESENTATION}_t{t}.npz"
     if not os.path.exists(path):
         print(f"  step {t}: no cached vec(B) at {path} -- skipped")
         continue

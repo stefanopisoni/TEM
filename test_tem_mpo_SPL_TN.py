@@ -20,6 +20,7 @@ import matplotlib.pyplot as plt
 import quimb.tensor as qtn
 
 import pauli_weight as pw
+import ptm
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +46,16 @@ SEED = 42
 # bond of the TFIM circuit grows by ~x4 per Trotter step (4, 16, 64, 256 for
 # 1..4 steps), so chi = 16 silently destroys anything past step 2.  Watch the
 # Tr[rho] diagnostic -- it is 1 for an untruncated state.
+# Basis carried on the phys-4 legs.  "ptm" stores an operator by its Pauli
+# coefficients (B = sum_P b_P P); "vec" stores it in the Liouville basis
+# {|a><b|} with alpha = 2a+b.  Both give identical results -- the change of
+# basis is site-local, so every bond structure and every MPS/MPO algorithm
+# below is untouched -- but PTM makes the SPL noise diagonal, keeps the whole
+# pipeline real, and needs no complex numbers in the inverse noise MPO.
+# "vec" is retained as the independent reference the PTM path is checked
+# against; see tests_ptm.py and tests_representation.py.
+REPRESENTATION = "ptm"                    # "ptm" | "vec"
+
 COMPRESS_BOND = 400
 
 # Peak size allowed for the (shots x bond x bond) intermediates inside the
@@ -387,6 +398,8 @@ def build_generator_mpo(gen, n, w_override=None):
     If w_override is given, use it instead of gen["w"] (used by the
     inverse-noise builder to substitute w -> (1 + e^{+2 lambda})/2).
     """
+    if REPRESENTATION == "ptm":
+        return build_generator_mpo_ptm(gen, n, w_override)
     sites = gen["sites"]
     paulis = gen["paulis"]
     w = gen["w"] if w_override is None else w_override
@@ -448,6 +461,64 @@ def build_generator_mpo(gen, n, w_override=None):
     return qtn.MatrixProductOperator(arrays, shape="lrud")
 
 
+def build_generator_mpo_ptm(gen, n, w_override=None):
+    """Lambda_k as a phys-4 MPO in the Pauli basis.
+
+    Diagonal here: Lambda_k multiplies a Pauli string by 1 if it commutes with
+    P_k and by 2w - 1 if it anticommutes, so the site tensors are
+        d[a] = w + (1 - w) prod_q s_q[a_q],
+    a sum of two product terms and hence bond 2 across the support.
+
+    The bond-2 split is deliberately ASYMMETRIC -- both scalars sit on the
+    left site and the right site carries ones -- where the vec builder splits
+    symmetrically as sqrt(w), sqrt(1-w).  For the inverse channel w_inv > 1
+    makes 1 - w_inv negative, so the symmetric split needs the square root of
+    a negative number and drags the whole pipeline into complex arithmetic.
+    Nothing here takes that square root, so forward and inverse are both real.
+    """
+    sites, paulis = gen["sites"], gen["paulis"]
+    w = gen["w"] if w_override is None else w_override
+    smin, smax = sites[0], sites[-1]
+    sgn = {s: ptm.commutation_signs(ptm.LABELS.index(p))
+           for s, p in zip(sites, paulis)}
+    I4 = np.eye(4)
+
+    arrays = []
+    for q in range(n):
+        first, last = q == 0, q == n - 1
+        if not (smin <= q <= smax):
+            T = I4
+            arrays.append(T.reshape(1, 4, 4) if first or last
+                          else T.reshape(1, 1, 4, 4))
+        elif smin == smax:
+            T = np.diag(ptm.spl_diagonal(ptm.LABELS.index(paulis[0]), w))
+            arrays.append(T.reshape(1, 4, 4) if first or last
+                          else T.reshape(1, 1, 4, 4))
+        else:
+            D = np.diag(sgn.get(q, np.ones(4)))
+            if q == smin:
+                # both scalars sit on this site; the far end carries ones
+                if first:
+                    arr = np.zeros((2, 4, 4))          # (r, u, d)
+                    arr[0], arr[1] = w * I4, (1.0 - w) * D
+                else:
+                    arr = np.zeros((1, 2, 4, 4))       # (l, r, u, d)
+                    arr[0, 0], arr[0, 1] = w * I4, (1.0 - w) * D
+                arrays.append(arr)
+            elif q == smax:
+                arr = np.zeros((2, 4, 4)) if last else np.zeros((2, 1, 4, 4))
+                if last:
+                    arr[0], arr[1] = I4, D
+                else:
+                    arr[0, 0], arr[1, 0] = I4, D
+                arrays.append(arr)
+            else:
+                arr = np.zeros((2, 2, 4, 4))
+                arr[0, 0], arr[1, 1] = I4, D
+                arrays.append(arr)
+    return qtn.MatrixProductOperator(arrays, shape="lrud")
+
+
 def build_inverse_generator_mpo(gen, n):
     """Lambda_k^{-1} in vec(rho) space: same MPO structure but with
         w_inv = (1 + e^{+2 lambda_k}) / 2 = (1 + 1/eig(Lambda_k)) / 2 > 1
@@ -467,17 +538,25 @@ def build_inverse_generator_mpo(gen, n):
 # (U* (x) U) on the phys-4 legs.  After every (RY + CZ chain) block we apply
 # the same SPL MPO sweep used in the single-shot pipeline.
 def vec_zero_state_mps(n):
-    """vec(|0><0|^{otimes n}) as a phys-4 product MPS (bond 1 everywhere)."""
-    s_mid  = np.array([1, 0, 0, 0], dtype=complex).reshape(1, 1, 4)
-    s_edge = np.array([1, 0, 0, 0], dtype=complex).reshape(1, 4)
-    arrays = [s_edge] + [s_mid] * (n - 2) + [s_edge]
+    """|0><0|^{otimes n} as a phys-4 product MPS (bond 1 everywhere).
+
+    In the vec basis that is the coefficient of |0><0|; in PTM it is
+    (I + Z)/2, i.e. coefficients (1/2, 0, 0, 1/2)."""
+    site = (np.array([0.5, 0, 0, 0.5]) if REPRESENTATION == "ptm"
+            else np.array([1, 0, 0, 0], dtype=complex))
+    arrays = ([site.reshape(1, 4)]
+              + [site.reshape(1, 1, 4)] * (n - 2)
+              + [site.reshape(1, 4)])
     return qtn.MatrixProductState(arrays, shape="lrp")
 
 
 def gate_super_1q(U):
-    """1-qubit unitary super-op in vec(rho) row-major convention.
-    vec(U rho U†)[2a'+b'] = sum_{a,b} (U⊗U*)[2a'+b', 2a+b] vec(rho)[2a+b]
-    = kron(U, U*).  Shape 4x4."""
+    """1-qubit unitary conjugation as a phys-4 superoperator, 4x4.
+
+    vec:  kron(U, U*), from vec(U rho U†)[2a'+b'] = (U (x) U*) vec(rho).
+    ptm:  R[a, b] = Tr[sigma_a U sigma_b U^dag] / 2, real and orthogonal."""
+    if REPRESENTATION == "ptm":
+        return ptm.super_1q(U)
     return np.kron(U, U.conj()).astype(complex)
 
 
@@ -487,6 +566,8 @@ def gate_super_2q(U2):
     ((a0,a1),(b0,b1)) but MPS phys legs use alpha_q = 2*a_q + b_q,
     i.e. ((a0,b0),(a1,b1)).  Build G directly via einsum.
     Returns G[alpha0', alpha1', alpha0, alpha1], shape (4,4,4,4)."""
+    if REPRESENTATION == "ptm":
+        return ptm.super_2q(U2)
     U4 = U2.reshape(2, 2, 2, 2)                       # [a0',a1',a0,a1]
     G = np.einsum('abcd,efgh->aebfcgdh', U4, U4.conj())
     # axes after einsum: (a0',b0',a1',b1',a0,b0,a1,b1)
@@ -612,20 +693,26 @@ def vec_observable_mps(pauli_terms, n):
     Bond dim = number of terms (no compression yet).
     """
     k = len(pauli_terms)
+    # In PTM a Pauli string IS a basis vector, so its coefficient tensor is
+    # the indicator of its own label -- no change of basis to apply.
+    if REPRESENTATION == "ptm":
+        table, dt = {L: np.eye(4)[i] for i, L in enumerate(ptm.LABELS)}, float
+    else:
+        table, dt = PAULI_VEC, complex
     arrays = []
     for q in range(n):
         if q == 0:
-            arr = np.zeros((1, k, 4), dtype=complex)
+            arr = np.zeros((1, k, 4), dtype=dt)
             for i, (c, ps) in enumerate(pauli_terms):
-                arr[0, i, :] = c * PAULI_VEC[ps[q]]
+                arr[0, i, :] = c * table[ps[q]]
         elif q == n - 1:
-            arr = np.zeros((k, 1, 4), dtype=complex)
+            arr = np.zeros((k, 1, 4), dtype=dt)
             for i, (_c, ps) in enumerate(pauli_terms):
-                arr[i, 0, :] = PAULI_VEC[ps[q]]
+                arr[i, 0, :] = table[ps[q]]
         else:
-            arr = np.zeros((k, k, 4), dtype=complex)
+            arr = np.zeros((k, k, 4), dtype=dt)
             for i, (_c, ps) in enumerate(pauli_terms):
-                arr[i, i, :] = PAULI_VEC[ps[q]]
+                arr[i, i, :] = table[ps[q]]
         arrays.append(arr)
     return qtn.MatrixProductState(arrays, shape="lrp")
 
@@ -694,8 +781,10 @@ if SINGLE_DEPTH_DIAGNOSTICS:
 # output within MPO truncation.
 
 def identity_mpo_phys4(n):
-    """Identity superoperator as phys-4 MPO: each site = I_{4x4}, bond 1."""
-    I4 = np.eye(4, dtype=complex)
+    """Identity superoperator as phys-4 MPO: each site = I_{4x4}, bond 1.
+    Basis independent (S I S^-1 = I), but kept real so it does not promote a
+    PTM pipeline to complex."""
+    I4 = np.eye(4) if REPRESENTATION == "ptm" else np.eye(4, dtype=complex)
     arrays = []
     for q in range(n):
         if q == 0 or q == n - 1:
@@ -707,8 +796,8 @@ def identity_mpo_phys4(n):
 
 def single_qubit_super_mpo(U, q, n):
     """1q super-op kron(U, U*) on site q, identity elsewhere.  Bond 1."""
-    S = np.kron(U, U.conj()).astype(complex)
-    I4 = np.eye(4, dtype=complex)
+    S = gate_super_1q(U)
+    I4 = np.eye(4)
     arrays = []
     for site in range(n):
         T = S if site == q else I4
@@ -723,6 +812,7 @@ def two_qubit_super_mpo(U2, q, n):
     """2q super-op on (q, q+1) via SVD across the bond.  Bond <= 4 across
     the support, 1 elsewhere."""
     G = gate_super_2q(U2)                              # (u0, u1, d0, d1)
+    I4 = np.eye(4) if REPRESENTATION == "ptm" else np.eye(4, dtype=complex)
     G_re = G.transpose(0, 2, 1, 3).reshape(16, 16)     # rows (u0,d0), cols (u1,d1)
     Uu, s, Vh = np.linalg.svd(G_re, full_matrices=False)
     chi = int((s > 1e-12).sum())
@@ -731,7 +821,6 @@ def two_qubit_super_mpo(U2, q, n):
     A_site = (Uu * sqrt_s).reshape(4, 4, chi)          # (u0, d0, r)
     B_site = (sqrt_s[:, None] * Vh).reshape(chi, 4, 4) # (l, u1, d1)
     A_lrud = A_site.transpose(2, 0, 1)                 # (r=chi, u, d)
-    I4 = np.eye(4, dtype=complex)
     arrays = []
     for site in range(n):
         if site == q:
@@ -818,31 +907,34 @@ if SINGLE_DEPTH_DIAGNOSTICS:
 def vec_identity_mps(n):
     """vec(I^{otimes n}) as a phys-4 product MPS (bond 1 everywhere).
 
-    vec(I) = (1, 0, 0, 1) per site.  Contracting this against a vec(rho) MPS
+    vec(I) = (1, 0, 0, 1) per site in the vec basis; in PTM the identity has
+    a single Pauli coefficient, (1, 0, 0, 0).  Contracting this against a rho MPS
     with expect_B_rho_tn gives Tr[rho] -- the truncation diagnostic that used
     to be read off the diagonal of a dense reduced density matrix."""
-    a_edge = np.array([1, 0, 0, 1], dtype=complex).reshape(1, 4)
-    a_mid  = np.array([1, 0, 0, 1], dtype=complex).reshape(1, 1, 4)
-    return qtn.MatrixProductState([a_edge] + [a_mid] * (n - 2) + [a_edge],
-                                  shape="lrp")
+    site = (np.array([1.0, 0, 0, 0]) if REPRESENTATION == "ptm"
+            else np.array([1, 0, 0, 1], dtype=complex))
+    return qtn.MatrixProductState(
+        [site.reshape(1, 4)] + [site.reshape(1, 1, 4)] * (n - 2)
+        + [site.reshape(1, 4)], shape="lrp")
 
 
 def expect_B_rho_tn(vec_B, vec_rho, n):
     """Tr[B rho] via TN contraction (no dense 2^n materialisation).
 
-    Tr[B rho] = sum_alpha vec(B^T)[alpha] * vec(rho)[alpha], and the
+    vec: Tr[B rho] = sum_alpha vec(B^T)[alpha] * vec(rho)[alpha], and the
     per-qubit transpose B -> B^T acts on each phys-4 leg as the row/col
     swap a <-> b in alpha = 2a+b, i.e. the permutation [0, 2, 1, 3].
     Permute each phys leg of vec(B), then contract with vec(rho) on the
     matching site indices (no conjugation).  Cost ~ n * (D_B * D_rho)^2 * 4.
     """
-    perm = [0, 2, 1, 3]
     b = vec_B.copy()
-    for site in range(n):
-        t = b[site]
-        phys_ind = b.site_ind(site)
-        ax = t.inds.index(phys_ind)
-        t.modify(data=np.take(t.data, perm, axis=ax))
+    if REPRESENTATION == "vec":
+        perm = [0, 2, 1, 3]
+        for site in range(n):
+            t = b[site]
+            phys_ind = b.site_ind(site)
+            ax = t.inds.index(phys_ind)
+            t.modify(data=np.take(t.data, perm, axis=ax))
     # Make b's internal bonds unique from vec_rho's, then combine.  Phys legs
     # share names ('k{i}') across both MPSs, so combining auto-contracts them.
     site_inds = {b.site_ind(i) for i in range(n)}
@@ -850,7 +942,11 @@ def expect_B_rho_tn(vec_B, vec_rho, n):
     b.reindex_({ix: ix + "_btr" for ix in b_inner})
     tn = b | vec_rho.copy()
     res = tn ^ all
-    return complex(res.data if isinstance(res, qtn.Tensor) else res)
+    val = complex(res.data if isinstance(res, qtn.Tensor) else res)
+    # In PTM both operands are coefficient vectors, so the pairing picks up
+    # Tr[sigma_a sigma_a] = 2 per site.  No transpose is needed: the Pauli
+    # basis is its own dual up to that constant.
+    return val * (2.0 ** n) if REPRESENTATION == "ptm" else val
 
 
 # ---------------------------------------------------------------------------
@@ -1097,9 +1193,18 @@ def build_povm_sampler(vec_rho, n):
     with phys leg contracted onto vec(PI[k])^* for each k — and R[q] has
     shape (l_q,) — the right environment with vec(I) marginalised on
     sites q..n-1.  Pre-computed once, used per shot."""
-    vec_I = np.array([1.0, 0.0, 0.0, 1.0], dtype=complex)
-    PI_conj = np.stack([PI[k].ravel().conj()
-                        for k in range(N_OUTCOMES)])   # (n_out, 4)
+    # The effect enters as a trace functional, not a coefficient vector:
+    # p(k) = Tr[rho PI_k] factorises per site, and using Tr[sigma_a PI] (which
+    # is twice the PTM coefficient) absorbs the per-site factor 2 so no global
+    # 2^n is left over.  In the vec basis the same role is played by
+    # vec(PI)^*, since Tr[PI^dag rho] = Tr[PI rho] for Hermitian PI.
+    if REPRESENTATION == "ptm":
+        vec_I = ptm.covector(np.eye(2, dtype=complex))       # (2, 0, 0, 0)
+        PI_conj = np.stack([ptm.covector(PI[k]) for k in range(N_OUTCOMES)])
+    else:
+        vec_I = np.array([1.0, 0.0, 0.0, 1.0], dtype=complex)
+        PI_conj = np.stack([PI[k].ravel().conj()
+                            for k in range(N_OUTCOMES)])   # (n_out, 4)
     arrays = mps_to_lrp_arrays(vec_rho, n)
     A_pi = [np.einsum('lrp,kp->klr', A, PI_conj) for A in arrays]
     A_I = [np.einsum('lrp,p->lr', A, vec_I) for A in arrays]
@@ -1116,10 +1221,16 @@ def build_xi_kernel(vec_B, n):
     leg first permuted by [0,2,1,3] (the per-qubit transpose B → B^T from
     Step 1) and then contracted with vec(DUAL[k]) for each k.
     Per-shot ξ_k(s) = chain-product of BT_dual[q][k_q(s)]."""
-    perm = np.array([0, 2, 1, 3])
-    DUAL_vec = np.stack([DUAL[k].ravel()
-                         for k in range(N_OUTCOMES)])  # (n_out, 4)
-    M = DUAL_vec[:, perm]                          # M[k, beta] = vec(D_k)[perm[beta]]
+    # Same duality as in build_povm_sampler: the dual snapshot is a trace
+    # functional.  In PTM that removes the transpose entirely -- the Pauli
+    # basis is self-dual up to the per-site factor 2 that covector() carries.
+    if REPRESENTATION == "ptm":
+        M = np.stack([ptm.covector(DUAL[k]) for k in range(N_OUTCOMES)])
+    else:
+        perm = np.array([0, 2, 1, 3])
+        DUAL_vec = np.stack([DUAL[k].ravel()
+                             for k in range(N_OUTCOMES)])  # (n_out, 4)
+        M = DUAL_vec[:, perm]                      # M[k, beta] = vec(D_k)[perm[beta]]
     arrays = mps_to_lrp_arrays(vec_B, n)
     return [np.einsum('lrp,kp->klr', A, M) for A in arrays]
 
@@ -1369,6 +1480,17 @@ PAPER_FRAME = (0.001, 0.001, 0.998)     # the frame Fig. 3 of the paper uses
 PAPER_Q = 300                            # basis configurations behind Eq. (B.3)
 CACHE_VEC_B = True                       # dump vec(B) per step for re-analysis
 
+def pauli_arrays(obj, n):
+    """Per-site Pauli coefficient arrays c_P of an operator MPS.
+
+    Under REPRESENTATION = "ptm" the MPS already holds exactly these, so the
+    change of basis is the identity; under "vec" it is pauli_weight's per-site
+    4x4 transform.  Both produce the convention pauli_weight expects,
+    c_P = Tr[P B] / 2^n."""
+    arrs = mps_to_lrp_arrays(obj, n)
+    return arrs if REPRESENTATION == "ptm" else pw.to_pauli_arrays(arrs)
+
+
 def exact_sd(frame, vec_B, vec_rho, n):
     """std[xi] of the per-shot shadow estimator under a randomised-Pauli frame.
 
@@ -1392,7 +1514,7 @@ def report_pauli_weight(vec_B, vec_rho, n, tuned_frame, top=6):
     rho-dependent cross terms.  Printing both separates "B is intrinsically
     expensive under this frame" from "this particular rho makes it expensive".
     """
-    cP = pw.to_pauli_arrays(mps_to_lrp_arrays(vec_B, n))
+    cP = pauli_arrays(vec_B, n)
     tot = pw.total_weight(cP)
     im2, im_frac = pw.hermiticity_defect(cP)
     s_xy = pw.weight_spectrum(cP, "XY")
@@ -1435,7 +1557,7 @@ def report_pauli_weight(vec_B, vec_rho, n, tuned_frame, top=6):
     # x1000).  Truncating the shadow spectrum at K therefore reproduces what
     # the empirical estimator reports, and comparing it against the full sum
     # says by how much Eq. (B.3) under-reports at this depth.
-    cA = pw.to_pauli_arrays(mps_to_lrp_arrays(vec_A, n))
+    cA = pauli_arrays(vec_A, n)
     m2_raw = pw.shadow_norm_sq(cA, PAPER_FRAME)
     cum = np.cumsum(sh_xy)
     p_xy = PAPER_FRAME[0] + PAPER_FRAME[1]
@@ -1531,7 +1653,8 @@ for _t in TROTTER_GRID:
         os.makedirs("cache", exist_ok=True)
         for _tag, _obj in (("vecB", _vB), ("rho", _state_noisy)):
             np.savez_compressed(
-                f"cache/{_tag}_N{NQUBITS}_chi{COMPRESS_BOND}_t{_t}.npz",
+                f"cache/{_tag}_N{NQUBITS}_chi{COMPRESS_BOND}"
+                f"_{REPRESENTATION}_t{_t}.npz",
                 **{f"s{_q}": _a for _q, _a
                    in enumerate(mps_to_lrp_arrays(_obj, NQUBITS))})
 
