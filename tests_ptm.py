@@ -14,6 +14,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_tem_mpo_SPL_TN as tem      # noqa: E402
 import ptm                             # noqa: E402
 
+# This file transforms the *vec-basis* objects into PTM and checks them against
+# ptm.py's direct constructions, so the reference side must be pinned to "vec".
+# gate_super_1q / gate_super_2q dispatch on REPRESENTATION, and leaving it at
+# the module default would hand back an already-PTM matrix to be transformed a
+# second time.
+tem.REPRESENTATION = "vec"
+
 rng = np.random.default_rng(5)
 FAIL = 0
 

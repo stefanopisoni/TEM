@@ -882,6 +882,36 @@ def build_full_noise_inverse_mpo(gens, n, max_bond, cutoff=1e-12):
     return M
 
 
+def extend_M_dag_mpo(M, layers_new, n, max_bond, cutoff=1e-12):
+    """Continue the middle-out recursion on an existing M^dag.
+
+        M_l^dag = Lambda_l^{-1} . V_l . M_{l-1}^dag . V_l^{-1}
+
+    The recursion depends only on M_{l-1}^dag and layer l, so extending a
+    cached M^dag by a few layers is bit-identical to rebuilding it from
+    layer 1 -- compressions included, since the sequence of operations is the
+    same (verified: relative difference 0.0).
+
+    This is what makes the Trotter sweep O(T) instead of O(T^2).  The
+    recursion already passes through M^dag at every intermediate depth, and
+    those are exactly the depths Fig. 3b plots; rebuilding from scratch at
+    each plotted step recomputes all of them.  The recursion itself is
+    unchanged -- this is about not discarding its intermediate results.
+    """
+    for L in layers_new:
+        Lambda_inv = build_full_noise_inverse_mpo(L["gens"], n,
+                                                  max_bond, cutoff)
+        V     = build_ops_mpo(L["ops"], n, max_bond, cutoff)
+        V_inv = build_ops_mpo(L["ops"], n, max_bond, cutoff, inverse=True)
+        M = M.apply(V_inv)
+        M.compress(max_bond=max_bond, cutoff=cutoff)
+        M = V.apply(M)
+        M.compress(max_bond=max_bond, cutoff=cutoff)
+        M = Lambda_inv.apply(M)
+        M.compress(max_bond=max_bond, cutoff=cutoff)
+    return M
+
+
 def build_M_dag_mpo(layers, n, max_bond, cutoff=1e-12):
     """Middle-out construction of M^dag as a single MPO.
 
@@ -892,21 +922,8 @@ def build_M_dag_mpo(layers, n, max_bond, cutoff=1e-12):
        (A . B)(psi) = A(B(psi)); we wrap M_{l-1}^dag with V on the left and
        V^{-1} on the right via two successive .apply() calls, then compose
        Lambda_l^{-1} on the left."""
-    depth = len(layers)
     M = build_full_noise_inverse_mpo(layers[0]["gens"], n, max_bond, cutoff)
-    for l in range(1, depth):
-        Lambda_inv = build_full_noise_inverse_mpo(layers[l]["gens"], n,
-                                                  max_bond, cutoff)
-        V     = build_ops_mpo(layers[l]["ops"], n, max_bond, cutoff)
-        V_inv = build_ops_mpo(layers[l]["ops"], n, max_bond, cutoff,
-                              inverse=True)
-        M = M.apply(V_inv)
-        M.compress(max_bond=max_bond, cutoff=cutoff)
-        M = V.apply(M)
-        M.compress(max_bond=max_bond, cutoff=cutoff)
-        M = Lambda_inv.apply(M)
-        M.compress(max_bond=max_bond, cutoff=cutoff)
-    return M
+    return extend_M_dag_mpo(M, layers[1:], n, max_bond, cutoff)
 
 
 if SINGLE_DEPTH_DIAGNOSTICS:
@@ -1616,6 +1633,12 @@ pauli_diag = []      # one report_pauli_weight dict per Trotter step
 
 _state_noisy = vec_zero_state_mps(NQUBITS)
 _state_ideal = vec_zero_state_mps(NQUBITS)
+# M^dag is carried across Trotter steps by extend_M_dag_mpo, which requires
+# the grid to be contiguous from 1 so that each step appends exactly its own
+# sub-layers.
+_Mdag_running = None
+assert TROTTER_GRID == list(range(1, len(TROTTER_GRID) + 1)), \
+    "incremental M^dag needs a contiguous Trotter grid starting at 1"
 
 # t = 0: no gates and no noise, so exact, unmitigated and mitigated all equal
 # <A> on |0...0>.  Including it anchors the decay -- without it the plot starts
@@ -1645,7 +1668,15 @@ for _t in TROTTER_GRID:
     # construction the paper describes; "direct" instead pushes M^dag's
     # factors through vec(A) one at a time.
     if VEC_B_METHOD == "mpo":
-        _Mdag = build_M_dag_mpo(_layers_t, NQUBITS, COMPRESS_BOND)
+        # Continue the recursion from the previous step rather than restarting
+        # it: identical output, O(T) instead of O(T^2) sub-layer builds.
+        _new = LAYERS[(_t - 1) * SUBLAYERS_PER_STEP: _t * SUBLAYERS_PER_STEP]
+        if _Mdag_running is None:
+            _Mdag_running = build_M_dag_mpo(_new, NQUBITS, COMPRESS_BOND)
+        else:
+            _Mdag_running = extend_M_dag_mpo(_Mdag_running, _new, NQUBITS,
+                                             COMPRESS_BOND)
+        _Mdag = _Mdag_running
         _vB   = _Mdag.apply(vec_A)
         _vB.compress(max_bond=COMPRESS_BOND)
         _mbond = _Mdag.max_bond()
