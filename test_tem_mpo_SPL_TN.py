@@ -56,6 +56,21 @@ SEED = 42
 # against; see tests_ptm.py and tests_representation.py.
 REPRESENTATION = "ptm"                    # "ptm" | "vec"
 
+# Working dtype for the PTM path.  Every PTM object is mathematically real --
+# unitary PTMs are real orthogonal, the SPL diagonals are real, and every
+# operator carried is Hermitian -- so float64 ought to halve memory and
+# roughly double throughput, and it does for the first three Trotter steps.
+# It is nevertheless NOT safe on this machine.  numpy 2.2.6 here links Apple
+# Accelerate for BLAS/LAPACK, and at n=10, chi=400 the real path diverges
+# abruptly inside a noise sweep (Tr[rho] 0.999995 -> 0.038 at one generator,
+# bit-identical up to the one before) and then segfaults.  Isolated checks
+# exonerate the obvious suspects: np.linalg.svd agrees to 1e-16 between real
+# and complex, and quimb's compress is accurate on both random and
+# steeply-decaying synthetic MPS.  A segfault is not reachable from this code,
+# so the fault is below numpy.  complex128 reproduces the vec pipeline exactly.
+# Flip this back to np.float64 only with a different BLAS.
+PTM_DTYPE = np.complex128
+
 COMPRESS_BOND = 400
 
 # Peak size allowed for the (shots x bond x bond) intermediates inside the
@@ -481,7 +496,7 @@ def build_generator_mpo_ptm(gen, n, w_override=None):
     smin, smax = sites[0], sites[-1]
     sgn = {s: ptm.commutation_signs(ptm.LABELS.index(p))
            for s, p in zip(sites, paulis)}
-    I4 = np.eye(4)
+    I4 = np.eye(4, dtype=PTM_DTYPE)
 
     arrays = []
     for q in range(n):
@@ -491,29 +506,31 @@ def build_generator_mpo_ptm(gen, n, w_override=None):
             arrays.append(T.reshape(1, 4, 4) if first or last
                           else T.reshape(1, 1, 4, 4))
         elif smin == smax:
-            T = np.diag(ptm.spl_diagonal(ptm.LABELS.index(paulis[0]), w))
+            T = np.diag(ptm.spl_diagonal(ptm.LABELS.index(paulis[0]), w)
+                        ).astype(PTM_DTYPE)
             arrays.append(T.reshape(1, 4, 4) if first or last
                           else T.reshape(1, 1, 4, 4))
         else:
-            D = np.diag(sgn.get(q, np.ones(4)))
+            D = np.diag(sgn.get(q, np.ones(4))).astype(PTM_DTYPE)
             if q == smin:
                 # both scalars sit on this site; the far end carries ones
                 if first:
-                    arr = np.zeros((2, 4, 4))          # (r, u, d)
+                    arr = np.zeros((2, 4, 4), dtype=PTM_DTYPE)   # (r, u, d)
                     arr[0], arr[1] = w * I4, (1.0 - w) * D
                 else:
-                    arr = np.zeros((1, 2, 4, 4))       # (l, r, u, d)
+                    arr = np.zeros((1, 2, 4, 4), dtype=PTM_DTYPE)  # (l,r,u,d)
                     arr[0, 0], arr[0, 1] = w * I4, (1.0 - w) * D
                 arrays.append(arr)
             elif q == smax:
-                arr = np.zeros((2, 4, 4)) if last else np.zeros((2, 1, 4, 4))
+                arr = (np.zeros((2, 4, 4), dtype=PTM_DTYPE) if last
+                       else np.zeros((2, 1, 4, 4), dtype=PTM_DTYPE))
                 if last:
                     arr[0], arr[1] = I4, D
                 else:
                     arr[0, 0], arr[1, 0] = I4, D
                 arrays.append(arr)
             else:
-                arr = np.zeros((2, 2, 4, 4))
+                arr = np.zeros((2, 2, 4, 4), dtype=PTM_DTYPE)
                 arr[0, 0], arr[1, 1] = I4, D
                 arrays.append(arr)
     return qtn.MatrixProductOperator(arrays, shape="lrud")
@@ -542,7 +559,8 @@ def vec_zero_state_mps(n):
 
     In the vec basis that is the coefficient of |0><0|; in PTM it is
     (I + Z)/2, i.e. coefficients (1/2, 0, 0, 1/2)."""
-    site = (np.array([0.5, 0, 0, 0.5]) if REPRESENTATION == "ptm"
+    site = (np.array([0.5, 0, 0, 0.5], dtype=PTM_DTYPE)
+            if REPRESENTATION == "ptm"
             else np.array([1, 0, 0, 0], dtype=complex))
     arrays = ([site.reshape(1, 4)]
               + [site.reshape(1, 1, 4)] * (n - 2)
@@ -556,7 +574,7 @@ def gate_super_1q(U):
     vec:  kron(U, U*), from vec(U rho U†)[2a'+b'] = (U (x) U*) vec(rho).
     ptm:  R[a, b] = Tr[sigma_a U sigma_b U^dag] / 2, real and orthogonal."""
     if REPRESENTATION == "ptm":
-        return ptm.super_1q(U)
+        return ptm.super_1q(U).astype(PTM_DTYPE)
     return np.kron(U, U.conj()).astype(complex)
 
 
@@ -567,7 +585,7 @@ def gate_super_2q(U2):
     i.e. ((a0,b0),(a1,b1)).  Build G directly via einsum.
     Returns G[alpha0', alpha1', alpha0, alpha1], shape (4,4,4,4)."""
     if REPRESENTATION == "ptm":
-        return ptm.super_2q(U2)
+        return ptm.super_2q(U2).astype(PTM_DTYPE)
     U4 = U2.reshape(2, 2, 2, 2)                       # [a0',a1',a0,a1]
     G = np.einsum('abcd,efgh->aebfcgdh', U4, U4.conj())
     # axes after einsum: (a0',b0',a1',b1',a0,b0,a1,b1)
@@ -696,7 +714,8 @@ def vec_observable_mps(pauli_terms, n):
     # In PTM a Pauli string IS a basis vector, so its coefficient tensor is
     # the indicator of its own label -- no change of basis to apply.
     if REPRESENTATION == "ptm":
-        table, dt = {L: np.eye(4)[i] for i, L in enumerate(ptm.LABELS)}, float
+        table = {L: np.eye(4)[i] for i, L in enumerate(ptm.LABELS)}
+        dt = PTM_DTYPE
     else:
         table, dt = PAULI_VEC, complex
     arrays = []
@@ -784,7 +803,8 @@ def identity_mpo_phys4(n):
     """Identity superoperator as phys-4 MPO: each site = I_{4x4}, bond 1.
     Basis independent (S I S^-1 = I), but kept real so it does not promote a
     PTM pipeline to complex."""
-    I4 = np.eye(4) if REPRESENTATION == "ptm" else np.eye(4, dtype=complex)
+    I4 = (np.eye(4, dtype=PTM_DTYPE) if REPRESENTATION == "ptm"
+          else np.eye(4, dtype=complex))
     arrays = []
     for q in range(n):
         if q == 0 or q == n - 1:
@@ -797,7 +817,7 @@ def identity_mpo_phys4(n):
 def single_qubit_super_mpo(U, q, n):
     """1q super-op kron(U, U*) on site q, identity elsewhere.  Bond 1."""
     S = gate_super_1q(U)
-    I4 = np.eye(4)
+    I4 = np.eye(4, dtype=S.dtype)
     arrays = []
     for site in range(n):
         T = S if site == q else I4
@@ -812,7 +832,8 @@ def two_qubit_super_mpo(U2, q, n):
     """2q super-op on (q, q+1) via SVD across the bond.  Bond <= 4 across
     the support, 1 elsewhere."""
     G = gate_super_2q(U2)                              # (u0, u1, d0, d1)
-    I4 = np.eye(4) if REPRESENTATION == "ptm" else np.eye(4, dtype=complex)
+    I4 = (np.eye(4, dtype=PTM_DTYPE) if REPRESENTATION == "ptm"
+          else np.eye(4, dtype=complex))
     G_re = G.transpose(0, 2, 1, 3).reshape(16, 16)     # rows (u0,d0), cols (u1,d1)
     Uu, s, Vh = np.linalg.svd(G_re, full_matrices=False)
     chi = int((s > 1e-12).sum())
@@ -911,7 +932,8 @@ def vec_identity_mps(n):
     a single Pauli coefficient, (1, 0, 0, 0).  Contracting this against a rho MPS
     with expect_B_rho_tn gives Tr[rho] -- the truncation diagnostic that used
     to be read off the diagonal of a dense reduced density matrix."""
-    site = (np.array([1.0, 0, 0, 0]) if REPRESENTATION == "ptm"
+    site = (np.array([1.0, 0, 0, 0], dtype=PTM_DTYPE)
+            if REPRESENTATION == "ptm"
             else np.array([1, 0, 0, 1], dtype=complex))
     return qtn.MatrixProductState(
         [site.reshape(1, 4)] + [site.reshape(1, 1, 4)] * (n - 2)
