@@ -26,7 +26,15 @@ import test_tem_mpo_SPL_TN as tem          # noqa: E402
 
 STEM = f"TEM_fig3_obs2_N{tem.NQUBITS}_T{tem.N_TROTTER}_chi{tem.COMPRESS_BOND}_mpo"
 sw = np.load(STEM + ".npz")
-b3 = np.load(f"B3_study_N{tem.NQUBITS}_chi{tem.COMPRESS_BOND}.npz")
+# The sweep now records both estimators itself, so the figure is driven by a
+# single file: err_*_b3 / overhead_b3* are the paper's Eq. (B.3), err_*_ex /
+# overhead_ex are the exact contracted variance.
+m = sw["t"] > 0
+b3 = {"t": sw["t"][m],
+      "b3_overhead_med": sw["overhead_b3"][m],
+      "b3_overhead_lo": sw["overhead_b3_lo"][m],
+      "b3_overhead_hi": sw["overhead_b3_hi"][m],
+      "true_overhead": sw["overhead_ex"][m]}
 pwd = np.load(STEM + "_pauli.npz") if os.path.exists(STEM + "_pauli.npz") else None
 
 g_step = (tem.gamma_pec(tem.gens_even) * tem.gamma_pec(tem.gens_odd)) ** 2
@@ -40,12 +48,13 @@ fig, (axb, axc, axd) = plt.subplots(
 axb.plot(t, sw["ideal"], "o-", color="#111827", ms=5, lw=1.4, label="exact")
 axb.plot(t, sw["noisy"], "s--", color="#dc2626", ms=5, lw=1.4,
          label="unmitigated")
-axb.errorbar(t, sw["obs"], yerr=sw["err_tem"], fmt="^-", color="#2563eb",
-             ms=5, lw=1.4, capsize=3, label="TEM (tuned frame)")
+axb.errorbar(t, sw["obs"], yerr=sw["err_tem_b3"], fmt="^-", color="#2563eb",
+             ms=5, lw=1.4, capsize=3, label="TEM, Eq. (B.3) error bars")
 axb.axhline(0.0, color="#9ca3af", lw=0.7)
 axb.set_ylabel(rf"$\langle {tem.OBSERVABLE_LABEL.strip('$')} \rangle$")
 axb.set_title(f"TFIM Trotter, $n={tem.NQUBITS}$, $\\chi={tem.COMPRESS_BOND}$, "
-              f"$S=3\\times10^6$", fontsize=11)
+              f"$S=3\\times10^6$, frame $(10^{{-3}},10^{{-3}},0.998)$ fixed",
+              fontsize=11)
 axb.grid(alpha=0.25)
 axb.legend(fontsize=9)
 axb.text(0.0, 1.015, "(b)", transform=axb.transAxes, fontsize=11,
@@ -65,9 +74,6 @@ axc.fill_between(tb, b3["b3_overhead_lo"], b3["b3_overhead_hi"],
                  color="#f59e0b", alpha=0.35, lw=0)
 axc.plot(tb, b3["b3_overhead_med"], "o-", color="#b45309", ms=5, lw=1.6,
          label=r"Eq. (B.3), $Q{=}300$  (median, 5–95%)")
-m = t > 0
-axc.plot(t[m], sw["overhead"][m], "^--", color="#2563eb", ms=5, lw=1.4,
-         label="exact, per-step tuned frame")
 axc.set_yscale("log")
 axc.set_ylabel("overhead as reported")
 axc.grid(alpha=0.25, which="both")

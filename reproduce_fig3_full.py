@@ -10,12 +10,15 @@ choice with the one stated in the paper:
 * Q=300 measurement configurations and M=10000 shots per configuration,
 * the double-averaging error estimator in Eq. (B.3),
 * a chi<=400 TEM mitigation MPO compressed with randomized SVD, and
-* both TEM and PEC data/overhead panels.
+* a dense state-vector exact curve, with the noisy state also capped at 400,
+* measurements only at Trotter steps 0, 4, 8, 12, 16, and 20, and
+* the TEM data and its comparison with the paper's theoretical overhead.
 
 Importing this module is cheap and does not launch the experiment.  Commands:
 
     python reproduce_fig3_full.py --validate
     python reproduce_fig3_full.py --run
+    python reproduce_fig3_full.py --run --with-pec  # optional, very expensive
 
 The full run is deliberately explicit because it is long and memory hungry.
 The paper does not publish its Monte-Carlo seed, so the exact locations of the
@@ -44,6 +47,8 @@ with contextlib.redirect_stdout(io.StringIO()):
 
 N = 10
 N_TROTTER = 20
+MEASURE_EVERY = 4
+MEASURE_STEPS = tuple(range(0, N_TROTTER + 1, MEASURE_EVERY))
 H = 1.0
 J = 0.5236
 DT = 0.5
@@ -52,9 +57,9 @@ SHOTS_PER_CONFIG = 10_000
 TOTAL_SHOTS = Q_CONFIGS * SHOTS_PER_CONFIG
 FRAME = (0.001, 0.001, 0.998)
 TEM_MAX_BOND = 400
-# A phys-4 MPS on ten sites has no bond larger than 4**5.  This cap therefore
-# makes the simulated ideal/noisy reference states exact up to roundoff.
-STATE_EXACT_BOND = 4 ** (N // 2)
+# The noisy density MPS uses the same practical resource cap as the mitigation
+# map.  The noiseless reference is kept exact and cheap as a 2**N state vector.
+NOISY_STATE_MAX_BOND = 400
 SEED = 230711740  # reproducible replacement; the paper's seed is unpublished
 OUTPUT_STEM = "figure3_full_reproduction"
 
@@ -414,14 +419,50 @@ def cache_unique_layer_mpos(layers):
     return cached
 
 
-def advance_reference_state(state, layer, noisy: bool):
-    """Advance a reference state without bond truncation for N=10."""
-    core.apply_ops_forward(state, layer["ops"], STATE_EXACT_BOND, cutoff=0.0)
-    if noisy:
-        state = core.apply_noise_sweep(
-            state, layer["gens"], N, STATE_EXACT_BOND, cutoff=0.0
-        )
+def advance_noisy_state(state, layer):
+    """Advance the noisy density MPS with the requested bond-400 cap."""
+    core.apply_ops_forward(
+        state, layer["ops"], NOISY_STATE_MAX_BOND, cutoff=0.0
+    )
+    state = core.apply_noise_sweep(
+        state, layer["gens"], N, NOISY_STATE_MAX_BOND, cutoff=0.0
+    )
     return state
+
+
+def apply_dense_gate(state, gate, sites):
+    """Apply a one- or two-qubit gate to a dense N-qubit state vector."""
+    sites = tuple(sites)
+    rest = tuple(q for q in range(N) if q not in sites)
+    order = sites + rest
+    inverse_order = np.argsort(order)
+    tensor = state.reshape((2,) * N).transpose(order)
+    tensor = gate.reshape(2 ** len(sites), 2 ** len(sites)) @ tensor.reshape(
+        2 ** len(sites), -1
+    )
+    return tensor.reshape((2,) * N).transpose(inverse_order).reshape(-1)
+
+
+def advance_exact_statevector(state, layer):
+    """Advance the exact noiseless 2**N state vector through one sublayer."""
+    for op in layer["ops"]:
+        if op[0] == "1q":
+            _, q, gate = op
+            state = apply_dense_gate(state, gate, (q,))
+        else:
+            _, q0, q1, gate = op
+            state = apply_dense_gate(state, gate, (q0, q1))
+    return state
+
+
+PARITY_SIGNS = (-1.0) ** np.array(
+    [int(i).bit_count() for i in range(2 ** N)], dtype=float
+)
+
+
+def exact_parity(state):
+    """Return <Z^otimes N> for a dense pure state."""
+    return float(np.dot(PARITY_SIGNS, np.abs(state) ** 2).real)
 
 
 SIGMAS = (core.X, core.Y, core.Z)
@@ -563,12 +604,14 @@ def sample_inverse_component(generators, rng):
 
 def apply_pauli_component(state, labels):
     ops = [("1q", q, core.PAULI[p]) for q, p in enumerate(labels) if p != "I"]
-    return core.apply_ops_forward(state, ops, STATE_EXACT_BOND, cutoff=0.0)
+    return core.apply_ops_forward(
+        state, ops, NOISY_STATE_MAX_BOND, cutoff=0.0
+    )
 
 
 def run_pec(layers, observable, rng):
     """PEC arm: Q inverse-noise circuit samples and M Z-basis shots each."""
-    means = np.empty((N_TROTTER + 1, Q_CONFIGS), dtype=float)
+    means = np.empty((len(MEASURE_STEPS), Q_CONFIGS), dtype=float)
     within = np.empty_like(means)
     means[0] = 1.0
     within[0] = 0.0
@@ -576,23 +619,26 @@ def run_pec(layers, observable, rng):
         state = core.vec_zero_state_mps(N)
         weight = 1.0
         for li, layer in enumerate(layers):
-            state = advance_reference_state(state, layer, noisy=True)
+            state = advance_noisy_state(state, layer)
             sign, paulis = sample_inverse_component(layer["gens"], rng)
             apply_pauli_component(state, paulis)
             weight *= sign * core.gamma_pec(layer["gens"])
             if (li + 1) % 4 == 0:
                 t = (li + 1) // 4
+                if t not in MEASURE_STEPS:
+                    continue
+                ti = MEASURE_STEPS.index(t)
                 parity = core.expect_B_rho_tn(observable, state, N).real
                 probability_plus = np.clip((1.0 + parity) / 2.0, 0.0, 1.0)
                 count_plus = rng.binomial(SHOTS_PER_CONFIG, probability_plus)
                 parity_mean = 2.0 * count_plus / SHOTS_PER_CONFIG - 1.0
-                means[t, q] = weight * parity_mean
-                within[t, q] = (weight ** 2 * SHOTS_PER_CONFIG
-                                * (1.0 - parity_mean ** 2))
+                means[ti, q] = weight * parity_mean
+                within[ti, q] = (weight ** 2 * SHOTS_PER_CONFIG
+                                 * (1.0 - parity_mean ** 2))
         print(f"    PEC circuit {q + 1:3d}/{Q_CONFIGS}", flush=True)
     pec_mean, pec_error = [], []
-    for t in range(N_TROTTER + 1):
-        m, e = b3_from_summaries(means[t], within[t])
+    for ti in range(len(MEASURE_STEPS)):
+        m, e = b3_from_summaries(means[ti], within[ti])
         pec_mean.append(m)
         pec_error.append(e)
     return np.asarray(pec_mean), np.asarray(pec_error)
@@ -616,6 +662,7 @@ def validate():
     noise_1, noise_2, layers, observable = paper_objects()
     assert len(noise_1) == len(noise_2) == 111
     assert len(layers) == 4 * N_TROTTER
+    assert MEASURE_STEPS == (0, 4, 8, 12, 16, 20)
     assert np.isclose(sum(FRAME), 1.0)
     assert observable.max_bond() == 1
     g1, g2 = core.gamma_pec(noise_1), core.gamma_pec(noise_2)
@@ -632,6 +679,14 @@ def validate():
     assert len(layers[3]["ops"]) == 8
     assert layers[0]["gens"] is noise_1 and layers[1]["gens"] is noise_1
     assert layers[2]["gens"] is noise_2 and layers[3]["gens"] is noise_2
+
+    # Dense noiseless evolution reproduces the analytic first-step parity.
+    psi = np.zeros(2 ** N, dtype=complex)
+    psi[0] = 1.0
+    for layer in layers[:4]:
+        psi = advance_exact_statevector(psi, layer)
+    assert np.isclose(np.linalg.norm(psi), 1.0, atol=1e-12)
+    assert np.isclose(exact_parity(psi), np.cos(2 * H * DT) ** N, atol=1e-12)
 
     # The IC frame must reconstruct an arbitrary one-qubit state.
     effects, duals = core.build_povm_frame("pauli", FRAME)
@@ -657,6 +712,7 @@ def validate():
     print(f"  Table II: 111 rates, gamma_PEC={g2:.12f} (paper: 1.162)")
     print(f"  circuit: {N_TROTTER} steps, {len(layers)} noisy CNOT sublayers")
     print(f"  frame: {FRAME}; shots: {Q_CONFIGS} x {SHOTS_PER_CONFIG:,}")
+    print(f"  measurement steps: {MEASURE_STEPS}; noisy-state bond <= {NOISY_STATE_MAX_BOND}")
 
 
 def draw_trotter_step(ax):
@@ -721,8 +777,9 @@ def plot_results(data, output_stem):
     draw_trotter_step(axa)
     axa.set_title("a", loc="left", fontweight="bold")
     axb.plot(t, data["noisy"], color="#ff9d9d", lw=1.4, label="noisy")
-    axb.errorbar(t, data["pec"], yerr=data["pec_error"], color="#5267ff",
-                 fmt=".-", lw=1.0, capsize=2, label="PEC")
+    if np.isfinite(data["pec"]).any():
+        axb.errorbar(t, data["pec"], yerr=data["pec_error"], color="#5267ff",
+                     fmt=".-", lw=1.0, capsize=2, label="PEC")
     axb.errorbar(t, data["tem"], yerr=data["tem_error"], color="#00a52b",
                  fmt=".-", lw=1.0, capsize=2, label="TEM")
     axb.plot(t, data["ideal"], "k--", lw=1.2, label="exact")
@@ -732,8 +789,9 @@ def plot_results(data, output_stem):
     axb.legend(frameon=False)
 
     valid = t > 0
-    axc.plot(t[valid], data["pec_error"][valid] / data["noisy_error"][valid],
-             ".", color="#5267ff", label="PEC")
+    if np.isfinite(data["pec_error"]).any():
+        axc.plot(t[valid], data["pec_error"][valid] / data["noisy_error"][valid],
+                 ".", color="#5267ff", label="PEC")
     axc.plot(t[valid], data["tem_error"][valid] / data["noisy_error"][valid],
              ".", color="#00a52b", label="TEM")
     axc.plot(t, data["gamma_pec"], color="#304ffe", lw=1.2,
@@ -750,7 +808,7 @@ def plot_results(data, output_stem):
     plt.close(fig)
 
 
-def run_full(output_stem=OUTPUT_STEM, skip_pec=False):
+def run_full(output_stem=OUTPUT_STEM, with_pec=False):
     """Launch the complete long-running reproduction."""
     validate()
     noise_1, noise_2, layers, observable = paper_objects()
@@ -759,7 +817,8 @@ def run_full(output_stem=OUTPUT_STEM, skip_pec=False):
     rng_tem, rng_pec, rng_noisy = [np.random.default_rng(s)
                                    for s in seed_sequence.spawn(3)]
 
-    ideal_state = core.vec_zero_state_mps(N)
+    ideal_state = np.zeros(2 ** N, dtype=complex)
+    ideal_state[0] = 1.0
     noisy_state = core.vec_zero_state_mps(N)
     m_dag = core.identity_mpo_phys4(N)
     ideal = [1.0]
@@ -767,7 +826,7 @@ def run_full(output_stem=OUTPUT_STEM, skip_pec=False):
     tem_mean, tem_error = [], []
     raw_mean, raw_error = [], []
 
-    # Figure 3 includes t=0 statistics as well as t=1..20.
+    # Keep the t=0 anchor, then measure only at the requested four-step cadence.
     rmean, rerr, tmean, terr = grouped_tem_measurement(
         noisy_state, observable, observable, rng_tem
     )
@@ -777,20 +836,22 @@ def run_full(output_stem=OUTPUT_STEM, skip_pec=False):
     tem_error.append(terr)
 
     print("Running TEM/reference arm ...", flush=True)
+    checkpoint_started = time.perf_counter()
     for li, layer in enumerate(layers):
-        started = time.perf_counter()
-        ideal_state = advance_reference_state(ideal_state, layer, noisy=False)
-        noisy_state = advance_reference_state(noisy_state, layer, noisy=True)
+        ideal_state = advance_exact_statevector(ideal_state, layer)
+        noisy_state = advance_noisy_state(noisy_state, layer)
         m_dag = advance_m_dagger(m_dag, layer, li, cached_mpos)
         if (li + 1) % 4 != 0:
             continue
 
         t = (li + 1) // 4
+        if t not in MEASURE_STEPS:
+            continue
         mitigated_observable = m_dag.apply(
             observable, compress=True, max_bond=TEM_MAX_BOND,
             cutoff=0.0, method="rsvd"
         )
-        ideal.append(core.expect_B_rho_tn(observable, ideal_state, N).real)
+        ideal.append(exact_parity(ideal_state))
         noisy.append(core.expect_B_rho_tn(observable, noisy_state, N).real)
         rmean, rerr, tmean, terr = grouped_tem_measurement(
             noisy_state, observable, mitigated_observable, rng_tem
@@ -801,21 +862,23 @@ def run_full(output_stem=OUTPUT_STEM, skip_pec=False):
         tem_error.append(terr)
         print(f"  step {t:2d}: ideal={ideal[-1]:+.6f} "
               f"noisy={noisy[-1]:+.6f} TEM={tmean:+.6f}+/-{terr:.3g} "
-              f"chi(M)={m_dag.max_bond()} [{time.perf_counter()-started:.0f}s]",
+              f"chi(M)={m_dag.max_bond()} "
+              f"[{time.perf_counter()-checkpoint_started:.0f}s since checkpoint]",
               flush=True)
+        checkpoint_started = time.perf_counter()
 
     ideal = np.asarray(ideal)
     noisy = np.asarray(noisy)
-    if skip_pec:
-        pec_mean = np.full(N_TROTTER + 1, np.nan)
-        pec_error = np.full(N_TROTTER + 1, np.nan)
-    else:
+    if with_pec:
         print("Running PEC arm ...", flush=True)
         pec_mean, pec_error = run_pec(layers, observable, rng_pec)
+    else:
+        pec_mean = np.full(len(MEASURE_STEPS), np.nan)
+        pec_error = np.full(len(MEASURE_STEPS), np.nan)
 
     noisy_error = computational_noisy_errors(noisy, rng_noisy)
     g_step = (core.gamma_pec(noise_1) * core.gamma_pec(noise_2)) ** 2
-    t = np.arange(N_TROTTER + 1, dtype=float)
+    t = np.asarray(MEASURE_STEPS, dtype=float)
     data = {
         "t": t,
         "ideal": ideal,
@@ -844,14 +907,14 @@ def main():
                         help="run only fast configuration/formula checks")
     action.add_argument("--run", action="store_true",
                         help="run the full long, memory-intensive reproduction")
-    parser.add_argument("--skip-pec", action="store_true",
-                        help="with --run, omit the especially expensive PEC arm")
+    parser.add_argument("--with-pec", action="store_true",
+                        help="with --run, also launch the especially expensive PEC arm")
     parser.add_argument("--output-stem", default=OUTPUT_STEM)
     args = parser.parse_args()
     if args.validate:
         validate()
     else:
-        run_full(args.output_stem, skip_pec=args.skip_pec)
+        run_full(args.output_stem, with_pec=args.with_pec)
 
 
 if __name__ == "__main__":

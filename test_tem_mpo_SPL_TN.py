@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 
 import quimb.tensor as qtn
 
+import b3_protocol as b3
 import pauli_weight as pw
 import ptm
 
@@ -113,7 +114,8 @@ POVM_KIND = "pauli"                       # "sic" | "pauli"
 # so (0.05, 0.05, 0.90) is the default here -- four orders of magnitude better
 # than the paper's value beyond depth 1, and its overhead tracks the
 # sqrt(gamma_PEC) scaling law (1.85 vs 1.71 at step 2, 3.71 vs 2.24 at step 3).
-PAULI_BASIS_PROBS = (0.05, 0.05, 0.90)     # (p_x, p_y, p_z); must sum to 1
+PAULI_BASIS_PROBS = (0.001, 0.001, 0.998)  # (p_x, p_y, p_z); must sum to 1
+# ^ the frame Fig. 3 of arXiv:2307.11740 uses, held fixed over all its steps.
 
 rng = np.random.default_rng(SEED)
 
@@ -1503,7 +1505,10 @@ SUBLAYERS_PER_STEP = 4
 # depth.  With exact_xi_moments the variance is cheap, so the frame can be
 # re-chosen per step by direct search -- a few seconds against the minutes
 # build_M_dag_mpo costs.  Set False to hold PAULI_BASIS_PROBS fixed.
-OPTIMISE_FRAME_PER_STEP = True
+# The paper holds one frame for all 20 steps, so reproducing it means False.
+# True re-optimises p per step -- a real improvement (nine orders of magnitude
+# off the step-5 variance) but a DEVIATION, and the two must not be conflated.
+OPTIMISE_FRAME_PER_STEP = False
 FRAME_GRID = (0.002, 0.005, 0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.15,
               0.2, 0.25, 1.0 / 3.0)
 
@@ -1517,6 +1522,16 @@ FRAME_GRID = (0.002, 0.005, 0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.15,
 PAULI_WEIGHT_READOUT = True
 PAPER_FRAME = (0.001, 0.001, 0.998)     # the frame Fig. 3 of the paper uses
 PAPER_Q = 300                            # basis configurations behind Eq. (B.3)
+
+# Error bars.  "b3" reproduces the paper: Q = 300 fixed basis configurations x
+# M = 10^4 shots, scored by the nested Eq. (B.3), with each configuration's
+# conditional moments contracted exactly rather than sampled (b3_protocol.py).
+# "exact" is Eq. (B.1) with the full variance contracted -- what the paper
+# cannot compute, and what shows Eq. (B.3) under-reporting by up to 1e9.
+# Both are always recorded; this only selects which one the sweep prints and
+# which one Fig. 3b draws.
+ERROR_BARS = "b3"                        # "b3" | "exact"
+B3_RUNS = 200                            # simulated runs of the Q-draw
 CACHE_VEC_B = True                       # dump vec(B) per step for re-analysis
 
 def pauli_arrays(obj, n):
@@ -1628,7 +1643,10 @@ if os.environ.get("TEM_IMPORT_ONLY") == "1":
     TROTTER_GRID = []
 
 sweep = {k: [] for k in ("t", "ideal", "noisy", "obs", "err_raw", "err_tem",
-                         "overhead", "tr", "bond_B", "bond_M")}
+                         "overhead", "tr", "bond_B", "bond_M",
+                         "err_raw_ex", "err_tem_ex", "overhead_ex",
+                         "err_raw_b3", "err_tem_b3", "overhead_b3",
+                         "overhead_b3_lo", "overhead_b3_hi")}
 pauli_diag = []      # one report_pauli_weight dict per Trotter step
 
 _state_noisy = vec_zero_state_mps(NQUBITS)
@@ -1647,7 +1665,12 @@ if TROTTER_GRID:
     _a0 = expect_B_rho_tn(vec_A, vec_zero_state_mps(NQUBITS), NQUBITS).real
     for _k, _v in (("t", 0), ("ideal", _a0), ("noisy", _a0), ("obs", _a0),
                    ("err_raw", 0.0), ("err_tem", 0.0), ("overhead", np.nan),
-                   ("tr", 1.0), ("bond_B", 1), ("bond_M", None)):
+                   ("tr", 1.0), ("bond_B", 1), ("bond_M", None),
+                   ("err_raw_ex", 0.0), ("err_tem_ex", 0.0),
+                   ("overhead_ex", np.nan),
+                   ("err_raw_b3", 0.0), ("err_tem_b3", 0.0),
+                   ("overhead_b3", np.nan), ("overhead_b3_lo", np.nan),
+                   ("overhead_b3_hi", np.nan)):
         sweep[_k].append(_v)
 print(f"\nTrotter sweep: steps {TROTTER_GRID}, chi = {COMPRESS_BOND}, "
       f"error bars at S = {PAPER_SHOTS:,}")
@@ -1725,8 +1748,26 @@ for _t in TROTTER_GRID:
     _m1B, _m2B = exact_xi_moments(_Api, build_xi_kernel(_vB,   NQUBITS), NQUBITS)
     _v_raw   = np.sqrt(max(_m2A.real - _m1A.real ** 2, 0.0))
     _v_tem   = np.sqrt(max(_m2B.real - _m1B.real ** 2, 0.0))
-    _err_raw = _v_raw / np.sqrt(PAPER_SHOTS)
-    _err_tem = _v_tem / np.sqrt(PAPER_SHOTS)
+    _err_raw_ex = _v_raw / np.sqrt(PAPER_SHOTS)
+    _err_tem_ex = _v_tem / np.sqrt(PAPER_SHOTS)
+
+    # The paper's own estimator, on the same frame and the same B.  Its median
+    # over independent draws of the Q configurations is what Fig. 3 reports;
+    # the spread matters too, because a run that happens to draw an x/y-heavy
+    # configuration reports something wildly different.
+    _b3 = b3.study_overhead(_Api, build_xi_kernel(vec_A, NQUBITS),
+                            build_xi_kernel(_vB, NQUBITS), NQUBITS, _frame,
+                            Q=PAPER_Q, M=10_000, n_runs=B3_RUNS, seed=100 + _t)
+    _err_raw_b3 = float(np.median(_b3["err_raw"]))
+    _err_tem_b3 = float(np.median(_b3["err_tem"]))
+    _ovh_b3 = float(np.median(_b3["overhead"]))
+    _ovh_b3_lo, _ovh_b3_hi = (float(x) for x in
+                              np.percentile(_b3["overhead"], [5, 95]))
+
+    if ERROR_BARS == "b3":
+        _err_raw, _err_tem = _err_raw_b3, _err_tem_b3
+    else:
+        _err_raw, _err_tem = _err_raw_ex, _err_tem_ex
     # Free correctness check: E[xi] must equal Tr[B rho] by the frame condition.
     _dchk = abs(_m1B.real - _e_obs)
     if _dchk > 1e-8 * max(1.0, abs(_e_obs)):
@@ -1740,10 +1781,17 @@ for _t in TROTTER_GRID:
     for _k, _v in (("t", _t), ("ideal", _e_ideal), ("noisy", _e_noisy),
                    ("obs", _e_obs), ("err_raw", _err_raw), ("err_tem", _err_tem),
                    ("overhead", _err_tem / _err_raw if _err_raw > 0 else np.nan),
-                   ("tr", _tr), ("bond_B", _vB.max_bond()), ("bond_M", _mbond)):
+                   ("tr", _tr), ("bond_B", _vB.max_bond()), ("bond_M", _mbond),
+                   ("err_raw_ex", _err_raw_ex), ("err_tem_ex", _err_tem_ex),
+                   ("overhead_ex", _v_tem / _v_raw if _v_raw > 0 else np.nan),
+                   ("err_raw_b3", _err_raw_b3), ("err_tem_b3", _err_tem_b3),
+                   ("overhead_b3", _ovh_b3),
+                   ("overhead_b3_lo", _ovh_b3_lo),
+                   ("overhead_b3_hi", _ovh_b3_hi)):
         sweep[_k].append(_v)
     print(f"  step {_t:>2}: ideal {_e_ideal:+.6f}  noisy {_e_noisy:+.6f}  "
-          f"TEM {_e_obs:+.6f} +/- {_err_tem:.2e}  gamma {sweep['overhead'][-1]:6.2f}  "
+          f"TEM {_e_obs:+.6f} +/- {_err_tem:.2e}  "
+          f"gamma(B.3) {_ovh_b3:6.2f}  gamma(exact) {_v_tem/_v_raw:9.3e}  "
           f"Tr {_tr:.5f}  |B| {_vB.max_bond():>4}"
           + (f"  |M| {_mbond:>4}" if _mbond else "")
           + (f"  p={_frame[0]:.3f}" if isinstance(_frame, tuple) else "")
