@@ -9,6 +9,7 @@ os.environ["TEM_IMPORT_ONLY"] = "1"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_tem_mpo_SPL_TN as tem          # noqa: E402
 import b3_protocol as b3                   # noqa: E402
+import reproduce_fig3_full as fig3         # noqa: E402
 
 FAIL = 0
 
@@ -74,6 +75,21 @@ for n, probs in ((3, (0.05, 0.05, 0.90)), (4, (0.001, 0.001, 0.998)),
     _, _, p = b3.conditional_moments(A_pi, BT, cfg)
     chk("P(cfg) == prod_q p_{a_q}", p,
         float(np.prod([probs[a] for a in cfg])), 1e-10)
+
+
+print("\nHermitian-estimator numerical guard")
+large_real = np.array([1.0e9 + 1.0e-3j])
+projected = fig3._real_estimator_values(large_real)
+chk("scale-relative roundoff is projected to real", projected[0], 1.0e9,
+    1e-15)
+
+try:
+    fig3._real_estimator_values(np.array([1.0 + 1.0e-4j]))
+except ValueError:
+    print("  [ok ] significant imaginary component is rejected")
+else:
+    print("  [FAIL] significant imaginary component was accepted")
+    FAIL += 1
 
 print("\n" + ("ALL PASS" if FAIL == 0 else f"{FAIL} FAILURES"))
 sys.exit(1 if FAIL else 0)

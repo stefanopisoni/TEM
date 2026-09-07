@@ -467,6 +467,37 @@ def exact_parity(state):
 
 SIGMAS = (core.X, core.Y, core.Z)
 
+# The PTM coefficients of every observable in this experiment are real, but
+# complex128 randomized SVDs can leave a tiny complex gauge residue.  The
+# strongly biased frame then multiplies some contractions by powers of 1/p,
+# so a fixed absolute check is not scale invariant.  Keep an absolute floor
+# for estimates near zero and a strict relative guard for large estimates.
+XI_IMAG_ATOL = 1e-8
+XI_IMAG_RTOL = 1e-10
+
+
+def _real_estimator_values(values):
+    """Project numerical roundoff onto the real Hermitian estimator.
+
+    Taking the real part is the PTM form of replacing B by (B + B^dagger)/2.
+    A genuinely non-Hermitian result still fails loudly, with diagnostics that
+    make the absolute and relative defect visible in the Slurm error log.
+    """
+    values = np.asarray(values)
+    if not np.iscomplexobj(values):
+        return values
+    imag_max = float(np.max(np.abs(values.imag), initial=0.0))
+    real_scale = max(1.0, float(np.max(np.abs(values.real), initial=0.0)))
+    allowed = XI_IMAG_ATOL + XI_IMAG_RTOL * real_scale
+    if imag_max > allowed:
+        raise ValueError(
+            "Hermitian estimator acquired a complex component: "
+            f"max |Im|={imag_max:.3e}, real scale={real_scale:.3e}, "
+            f"relative defect={imag_max / real_scale:.3e}, "
+            f"allowed={allowed:.3e}"
+        )
+    return values.real
+
 
 def basis_local_data(bases):
     """Projective effects and IC duals for one fixed N-qubit basis setting."""
@@ -533,10 +564,7 @@ def fixed_basis_xi(operator, duals, outcomes):
         for q in range(N):
             mats = kernels[q][outcomes[start:stop, q]]
             left = np.einsum("sl,slr->sr", left, mats)
-        vals = left[:, 0]
-        if np.max(np.abs(vals.imag), initial=0.0) > 1e-8:
-            raise ValueError("Hermitian estimator acquired a complex component")
-        result[start:stop] = vals.real
+        result[start:stop] = _real_estimator_values(left[:, 0])
     return result
 
 
