@@ -1,0 +1,179 @@
+"""Reproduce Fig. 3 of arXiv:2307.11740, entirely through the package.
+
+    python3 -m tem.examples.reproduce_fig3 --validate
+    python3 -m tem.examples.reproduce_fig3 --run
+    python3 -m tem.examples.reproduce_fig3 --replot cached.npz
+
+Every experiment-level choice is the paper's, taken from :mod:`tem.paper`:
+the published 111-rate tables, 20 Trotter steps of the Fig. 3(a) circuit,
+the fixed (0.001, 0.001, 0.998) frame, Q = 300 x M = 10^4 shots scored by
+Eq. (B.3), and Appendix-P compression at chi <= 400.
+
+Importing this module does nothing; the run is expensive and explicit.  What
+cannot be matched is the Monte-Carlo seed, which the paper does not publish.
+"""
+from __future__ import annotations
+
+import argparse
+import time
+
+import numpy as np
+
+np.seterr(all="ignore")   # Accelerate emits spurious matmul warnings here
+
+from tem import diagnostics as diag
+from tem import plot, reference, sweep
+from tem.basis import PTM
+from tem.paper import PAPER
+
+
+def validate(steps=2, small_n=4, small_chi=256):
+    """Cheap checks that the paper configuration is wired up correctly.
+
+    Each check is run at a size where it can actually be decided:
+
+      * the published tables and the Fig. 3 configuration, at n = 10 -- these
+        are arithmetic on the rates and cost nothing;
+      * the analytic one-step value, at n = 10, against a dense state vector;
+      * that the TN pipeline recovers the ideal value, at n = 4 with chi = 256.
+
+    The last one is deliberately *not* run at n = 10.  There the mitigation
+    map's exact bond is 16^5, so any affordable chi truncates it and "TEM
+    recovers the ideal value" is false for reasons that have nothing to do
+    with whether the code is wired up correctly.  Testing it at a size where
+    the map is exact is the only way to make it mean something.
+    """
+    print("validating the paper configuration\n", flush=True)
+    ok = True
+
+    def chk(name, got, want, tol):
+        nonlocal ok
+        good = abs(got - want) <= tol
+        ok = ok and good
+        print(f"  {'ok  ' if good else 'FAIL'}  {name:<46} "
+              f"{got:.6g}  (want {want:.6g})", flush=True)
+
+    print("  published rate tables (n = 10)")
+    even, odd = PAPER.channels()
+    # gamma_PEC depends on all 111 rates, so this cannot pass by accident.
+    # The paper quotes three decimals and truncates: we get 1.1837 / 1.1621.
+    chk("gamma_PEC, even-link noise", even.gamma_pec(), 1.183, 1e-3)
+    chk("gamma_PEC, odd-link noise", odd.gamma_pec(), 1.162, 1e-3)
+    chk("generators per layer", len(even), 111, 0)
+    chk("weight-1 generators (3n)",
+        sum(1 for g in even if g.weight == 1), 30, 0)
+    chk("weight-2 generators (9(n-1))",
+        sum(1 for g in even if g.weight == 2), 81, 0)
+
+    print("\n  Fig. 3 configuration")
+    chk("circuit depth per Trotter step",
+        PAPER.circuit(n_trotter=1).depth, 4, 0)
+    chk("total shots", PAPER.total_shots, 3_000_000, 0)
+    chk("observable weight", PAPER.observable().max_weight(), 10, 0)
+
+    print("\n  analytic value, dense reference (n = 10)")
+    snap = reference.exact_statevector(PAPER.circuit(n_trotter=1),
+                                       measure_at={4})[4]
+    chk("<Z^10> after one step vs cos(2 h dt)^10",
+        reference.exact_parity(snap),
+        np.cos(2 * PAPER.h * PAPER.dt) ** PAPER.n_qubits, 1e-12)
+
+    print(f"\n  TN pipeline, n = {small_n}, chi = {small_chi} "
+          f"(map untruncated) ...", flush=True)
+    from tem import channels, circuit as ci, observable as obs_mod
+    from tem.compress import legacy_core
+    rng = np.random.default_rng(0)
+    circ = ci.tfim_trotter(small_n, steps, PAPER.h, PAPER.J, PAPER.dt,
+                           channels.appendix_o_generators(small_n, rng),
+                           channels.appendix_o_generators(small_n, rng))
+    cfg = sweep.SweepConfig(circuit=circ, observable=obs_mod.global_z(small_n),
+                            plan=legacy_core(small_chi, cutoff=0.0), rep=PTM,
+                            frame=PAPER.povm_frame(), b3_runs=10,
+                            weight_readout=False)
+    pts = sweep.trotter_sweep(cfg, verbose=False)
+    dense = reference.exact_statevector(circ, measure_at={p.t * 4 for p in pts})
+    for p in pts[1:]:
+        chk(f"MPS ideal vs dense state vector, t={p.t}", p.ideal,
+            reference.exact_parity(dense[p.t * 4]), 1e-10)
+        chk(f"TEM recovers the ideal value, t={p.t}", p.tem, p.ideal, 1e-9)
+        chk(f"Tr[rho] == 1, t={p.t}", p.trace, 1.0, 1e-10)
+    flagged = [p.t for p in pts if not p.trustworthy]
+    print(f"  {'ok  ' if not flagged else 'FAIL'}  "
+          f"{'no step flagged as truncation-limited':<46} "
+          f"{flagged if flagged else 'none'}", flush=True)
+    ok = ok and not flagged
+
+    print("\n" + ("ALL PASS" if ok else "FAILURES"), flush=True)
+    return 0 if ok else 1
+
+
+def run(steps=None, stem="fig3_paper", tune_frame=False, b3_runs=200):
+    steps = steps or PAPER.n_trotter
+    circ = PAPER.circuit(n_trotter=steps)
+    plan = PAPER.compression()
+    print(f"circuit: {circ}\ncompression (Appendix P):\n{plan.summary()}")
+    print(f"frame: {PAPER.povm_frame()}   shots: {PAPER.total_shots:,}\n")
+
+    cfg = sweep.SweepConfig(
+        circuit=circ, observable=PAPER.observable(), plan=plan, rep=PTM,
+        frame=PAPER.povm_frame(), tune_frame=tune_frame,
+        paper_shots=PAPER.total_shots, b3_q=PAPER.q_configs,
+        b3_m=PAPER.shots_per_config, b3_runs=b3_runs)
+
+    # Checkpoint after every step: a 20-step run at chi = 400 is too long to
+    # lose to a crash, and each step is independently useful.
+    done = []
+
+    def checkpoint(p):
+        done.append(p)
+        sweep.save(done, stem + ".partial.npz")
+
+    t0 = time.perf_counter()
+    pts = sweep.trotter_sweep(cfg, on_point=checkpoint)
+    print(f"\ntotal {time.perf_counter() - t0:.0f}s")
+    print("\n" + plot.table(pts))
+    sweep.save(pts, stem + ".npz")
+    plot.save(pts, stem + ".pdf",
+              gamma_pec_per_step=PAPER.gamma_pec_per_step(),
+              title=(f"TFIM Trotter, n = {PAPER.n_qubits}, "
+                     f"h = {PAPER.h}, J = {PAPER.J}, "
+                     rf"$\delta t$ = {PAPER.dt}, $\chi \leq$ "
+                     f"{PAPER.tem_max_bond}"))
+    print(f"\nsaved {stem}.npz and {stem}.pdf")
+    bad = [p.t for p in pts if not p.trustworthy]
+    if bad:
+        print(f"steps flagged as truncation-limited: {bad}")
+    return 0
+
+
+def replot(path, stem=None):
+    data = sweep.load(path)
+    print(plot.table(data))
+    out = (stem or path.rsplit(".", 1)[0]) + ".pdf"
+    plot.save(data, out, gamma_pec_per_step=PAPER.gamma_pec_per_step())
+    print("\nsaved", out)
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--validate", action="store_true")
+    g.add_argument("--run", action="store_true")
+    g.add_argument("--replot", metavar="NPZ")
+    ap.add_argument("--steps", type=int, default=None)
+    ap.add_argument("--stem", default="fig3_paper")
+    ap.add_argument("--tune-frame", action="store_true")
+    ap.add_argument("--b3-runs", type=int, default=200)
+    ap.add_argument("--validate-chi", type=int, default=256,
+                    help="chi for --validate's small-n sweep")
+    a = ap.parse_args()
+    if a.validate:
+        return validate(small_chi=a.validate_chi)
+    if a.replot:
+        return replot(a.replot, a.stem if a.stem != "fig3_paper" else None)
+    return run(a.steps, a.stem, a.tune_frame, a.b3_runs)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,246 @@
+"""Sweeps: the objects that produce figures.
+
+Every result in this project is a sweep over *something* -- Trotter depth, chi,
+shot count, POVM bias, qubit number -- so the sweep is an object rather than a
+section of a script.  A sweep returns tidy records, caches to `.npz`, and
+carries its own diagnostics, so a figure can be restyled, re-analysed or
+audited without re-running the physics.
+
+Two error protocols are computed at every point and both are always recorded:
+
+``exact``
+    Eq. (B.1) with the variance *contracted* rather than sampled.  Under a
+    biased frame sum(xi^2) is carried by unobservably rare shots, so sampling
+    it does not converge; contracting it is exact and cheap.
+
+``b3``
+    The paper's own Eq. (B.3): Q fixed basis configurations x M shots, scored
+    by double averaging.  This is what Fig. 3c reports.
+
+They are recorded together because their disagreement is the project's main
+result: at depth the paper's estimator under-reports the true overhead by many
+orders of magnitude, because Q draws never reach the x/y weights that carry
+the variance.  A sweep that computed only one of them could not show this.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field, asdict
+from typing import List, Optional
+
+import numpy as np
+
+from . import b3 as _b3
+from . import diagnostics as diag
+from . import estimator as est
+from . import map as _map
+from .basis import PTM
+from .compress import CompressionPlan, legacy_core
+from .povm import PAPER_FRAME, Frame, PauliFrame
+
+
+@dataclass
+class SweepConfig:
+    """Everything that defines a Trotter sweep, in one value."""
+
+    circuit: object
+    observable: object
+    plan: CompressionPlan = field(default_factory=legacy_core)
+    rep: object = PTM
+    frame: Frame = field(default_factory=lambda: PauliFrame(PAPER_FRAME))
+    sublayers_per_step: int = 4
+    n_steps: Optional[int] = None          # default: all of the circuit
+    paper_shots: int = 300 * 10_000
+    tune_frame: bool = False               # re-optimise the frame per step
+    weight_readout: bool = True
+    b3_runs: int = 200
+    b3_q: int = 300
+    b3_m: int = 10_000
+    seed: int = 100
+
+    @property
+    def steps(self) -> List[int]:
+        total = self.circuit.depth // self.sublayers_per_step
+        return list(range(1, (self.n_steps or total) + 1))
+
+
+@dataclass
+class SweepPoint:
+    """One Trotter step's worth of results."""
+
+    t: int
+    ideal: float
+    noisy: float
+    tem: float
+    trace: float
+    bond_b: int
+    bond_m: Optional[int]
+    # exact protocol
+    err_raw_exact: float
+    err_tem_exact: float
+    overhead_exact: float
+    # paper Eq. (B.3) protocol
+    err_raw_b3: float
+    err_tem_b3: float
+    overhead_b3: float
+    overhead_b3_lo: float
+    overhead_b3_hi: float
+    frame_p: Optional[float] = None
+    seconds: float = 0.0
+    checks: diag.Checks = field(default_factory=diag.Checks)
+    weight: Optional[diag.WeightReport] = None
+
+    @property
+    def trustworthy(self) -> bool:
+        return self.checks.trustworthy
+
+    def row(self) -> str:
+        return (f"  step {self.t:>2}: ideal {self.ideal:+.6f}  "
+                f"noisy {self.noisy:+.6f}  TEM {self.tem:+.6f} "
+                f"+/- {self.err_tem_b3:.2e}  "
+                f"gamma(B.3) {self.overhead_b3:6.2f}  "
+                f"gamma(exact) {self.overhead_exact:9.3e}  "
+                f"Tr {self.trace:.5f}  |B| {self.bond_b:>4}"
+                + (f"  |M| {self.bond_m:>4}" if self.bond_m else "")
+                + (f"  p={self.frame_p:.3f}" if self.frame_p else "")
+                + f"  [{self.seconds:.0f}s]")
+
+
+def _zero_point(cfg, a0):
+    """t = 0: no gates and no noise, so all three arms equal <A> on |0..0>.
+
+    Including it anchors the plot; without it the curve starts mid-fall.
+    """
+    return SweepPoint(t=0, ideal=a0, noisy=a0, tem=a0, trace=1.0,
+                      bond_b=1, bond_m=None,
+                      err_raw_exact=0.0, err_tem_exact=0.0,
+                      overhead_exact=np.nan,
+                      err_raw_b3=0.0, err_tem_b3=0.0, overhead_b3=np.nan,
+                      overhead_b3_lo=np.nan, overhead_b3_hi=np.nan)
+
+
+def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
+    """Run the sweep, returning a list of :class:`SweepPoint`.
+
+    The forward trajectories are advanced in place and M^dag is carried
+    forward, so the whole sweep costs O(T) layer builds rather than O(T^2).
+    """
+    n = cfg.circuit.n_qubits
+    rep, plan = cfg.rep, cfg.plan
+    A = cfg.observable.as_mps(n, rep)
+    ident = rep.identity_functional(n)
+    chi = plan.map_mpo.max_bond
+
+    ideal_state = rep.zero_state(n)
+    noisy_state = rep.zero_state(n)
+    mm = _map.MitigationMap(cfg.circuit, plan, rep)
+    frame = cfg.frame
+
+    points = [_zero_point(cfg, rep.expect(A, rep.zero_state(n), n).real)]
+    for t in cfg.steps:
+        t0 = time.perf_counter()
+        lo, hi = (t - 1) * cfg.sublayers_per_step, t * cfg.sublayers_per_step
+        for layer in cfg.circuit.layers[lo:hi]:
+            _map.apply_ops(ideal_state, layer.ops, plan.gate_split, rep)
+            _map.apply_ops(noisy_state, layer.ops, plan.gate_split, rep)
+            noisy_state = _map.apply_channel(noisy_state, layer.channel, n,
+                                             plan.state, rep)
+
+        e_ideal = rep.expect(A, ideal_state, n).real
+        e_noisy = rep.expect(A, noisy_state, n).real
+        mm.extend_to(hi)
+        B = mm.observable(A)
+        e_tem = rep.expect(B, noisy_state, n).real
+        trace = rep.expect(ident, noisy_state, n).real
+
+        if cfg.tune_frame:
+            frame, _sd = diag.best_symmetric_frame(B, noisy_state, n, rep=rep)
+
+        report = None
+        if cfg.weight_readout and isinstance(frame, PauliFrame):
+            report = diag.weight_report(B, noisy_state, A, n, frame, rep,
+                                        q_configs=cfg.b3_q)
+
+        # exact protocol: contract both moments
+        A_pi, _R = est.build_sampler(noisy_state, n, frame, rep)
+        k_raw = est.build_xi_kernel(A, n, frame, rep)
+        k_tem = est.build_xi_kernel(B, n, frame, rep)
+        m1a, m2a = est.exact_moments(A_pi, k_raw, n)
+        m1b, m2b = est.exact_moments(A_pi, k_tem, n)
+        sd_raw = np.sqrt(max(m2a.real - m1a.real ** 2, 0.0))
+        sd_tem = np.sqrt(max(m2b.real - m1b.real ** 2, 0.0))
+        err_raw_ex = sd_raw / np.sqrt(cfg.paper_shots)
+        err_tem_ex = sd_tem / np.sqrt(cfg.paper_shots)
+
+        # the paper's protocol, on the same frame and the same B
+        probs = frame.probs if isinstance(frame, PauliFrame) else PAPER_FRAME
+        b3r = _b3.study_overhead(A_pi, k_raw, k_tem, n, probs,
+                                 Q=cfg.b3_q, M=cfg.b3_m,
+                                 n_runs=cfg.b3_runs, seed=cfg.seed + t)
+        lo_hi = np.percentile(b3r["overhead"], [5, 95])
+
+        checks = diag.merge(
+            diag.check_trace(trace, chi=chi),
+            diag.check_bond(mm.max_bond, chi, "M^dag",
+                            exact_bond=diag.max_bond_possible(
+                                n, 4, operator=True)),
+            diag.check_frame_condition(m1b.real, e_tem),
+            diag.check_resolvable(float(np.median(b3r["err_tem"])), e_tem))
+
+        pt = SweepPoint(
+            t=t, ideal=e_ideal, noisy=e_noisy, tem=e_tem, trace=trace,
+            bond_b=B.max_bond(), bond_m=mm.max_bond,
+            err_raw_exact=err_raw_ex, err_tem_exact=err_tem_ex,
+            overhead_exact=(sd_tem / sd_raw) if sd_raw > 0 else np.nan,
+            err_raw_b3=float(np.median(b3r["err_raw"])),
+            err_tem_b3=float(np.median(b3r["err_tem"])),
+            overhead_b3=float(np.median(b3r["overhead"])),
+            overhead_b3_lo=float(lo_hi[0]), overhead_b3_hi=float(lo_hi[1]),
+            frame_p=probs[0] if isinstance(frame, PauliFrame) else None,
+            seconds=time.perf_counter() - t0,
+            checks=checks, weight=report)
+        points.append(pt)
+        if verbose:
+            print(pt.row(), flush=True)
+            for m in pt.checks.messages:
+                print(f"     ** {m}", flush=True)
+        if on_point is not None:
+            on_point(pt)
+    return points
+
+
+# --- persistence ------------------------------------------------------------
+_SCALARS = ("t", "ideal", "noisy", "tem", "trace", "bond_b", "bond_m",
+            "err_raw_exact", "err_tem_exact", "overhead_exact",
+            "err_raw_b3", "err_tem_b3", "overhead_b3",
+            "overhead_b3_lo", "overhead_b3_hi", "frame_p", "seconds")
+
+
+def to_arrays(points) -> dict:
+    """Tidy column arrays, ready for `np.savez` or a plot."""
+    out = {}
+    for k in _SCALARS:
+        out[k] = np.array([np.nan if getattr(p, k) is None else getattr(p, k)
+                           for p in points], dtype=float)
+    out["trustworthy"] = np.array([p.trustworthy for p in points], dtype=bool)
+    have = [p.weight for p in points if p.weight is not None]
+    if have:
+        for k in ("shadow_paper", "shadow_tuned", "shadow_opt", "p_opt",
+                  "sd_paper", "m2_raw", "k_visible",
+                  "overhead_visible", "overhead_true", "under_report"):
+            out["w_" + k] = np.array(
+                [getattr(p.weight, k) if p.weight else np.nan
+                 for p in points], dtype=float)
+    return out
+
+
+def save(points, path):
+    """Cache a sweep so its figure can be restyled without re-running it."""
+    np.savez(path, **to_arrays(points))
+    return path
+
+
+def load(path) -> dict:
+    with np.load(path, allow_pickle=False) as f:
+        return {k: f[k] for k in f.files}
