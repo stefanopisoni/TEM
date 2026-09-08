@@ -46,9 +46,10 @@ with contextlib.redirect_stdout(io.StringIO()):
 
 
 N = 10
-N_TROTTER = 20
-MEASURE_EVERY = 4
-MEASURE_STEPS = tuple(range(0, N_TROTTER + 1, MEASURE_EVERY))
+DEFAULT_N_TROTTER = 20
+DEFAULT_MEASURE_STEPS = (0, 4, 8, 12, 16, 20)
+N_TROTTER = DEFAULT_N_TROTTER
+MEASURE_STEPS = DEFAULT_MEASURE_STEPS
 H = 1.0
 J = 0.5236
 DT = 0.5
@@ -62,6 +63,55 @@ TEM_MAX_BOND = 400
 NOISY_STATE_MAX_BOND = 400
 SEED = 230711740  # reproducible replacement; the paper's seed is unpublished
 OUTPUT_STEM = "figure3_full_reproduction"
+
+
+def configure_experiment(n_trotter, measure_steps):
+    """Set and validate the requested Trotter/measurement schedule."""
+    global N_TROTTER, MEASURE_STEPS
+    n_trotter = int(n_trotter)
+    measure_steps = tuple(int(t) for t in measure_steps)
+    if n_trotter < 1:
+        raise ValueError("--steps must be at least 1")
+    if not measure_steps:
+        raise ValueError("--measure-steps must contain at least one step")
+    if tuple(sorted(set(measure_steps))) != measure_steps:
+        raise ValueError("--measure-steps must be unique and increasing")
+    if measure_steps[0] < 0 or measure_steps[-1] > n_trotter:
+        raise ValueError(
+            f"--measure-steps must lie between 0 and {n_trotter}"
+        )
+    N_TROTTER = n_trotter
+    MEASURE_STEPS = measure_steps
+
+
+def parse_measure_steps(value):
+    """Parse a comma-separated measurement schedule for argparse."""
+    try:
+        return tuple(int(item.strip()) for item in value.split(",")
+                     if item.strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "measurement steps must be comma-separated integers"
+        ) from exc
+
+
+def _numpy_blas_name():
+    """Return the configured NumPy BLAS name for backend safety checks."""
+    config = getattr(np.__config__, "CONFIG", {})
+    return str(config.get("Build Dependencies", {}).get("blas", {}).get(
+        "name", "unknown"
+    )).lower()
+
+
+BLAS_NAME = _numpy_blas_name()
+
+
+def _production_ptm_dtype(blas_name=BLAS_NAME):
+    """Use real PTMs unless BLAS is unknown or Apple Accelerate."""
+    name = str(blas_name).lower()
+    if name == "unknown" or "accelerate" in name:
+        return np.complex128
+    return np.float64
 
 
 # Appendix O, Table I.  Operators retain the paper's one-based qubit labels.
@@ -337,7 +387,7 @@ def parse_rate_table(table: str) -> list[dict]:
 def configure_core():
     """Fix the shared tensor helpers to the representation used here."""
     core.REPRESENTATION = "ptm"
-    core.PTM_DTYPE = np.complex128
+    core.PTM_DTYPE = _production_ptm_dtype()
     core.PI, core.DUAL = core.build_povm_frame("pauli", FRAME)
     core.N_OUTCOMES = len(core.PI)
 
@@ -641,8 +691,10 @@ def run_pec(layers, observable, rng):
     """PEC arm: Q inverse-noise circuit samples and M Z-basis shots each."""
     means = np.empty((len(MEASURE_STEPS), Q_CONFIGS), dtype=float)
     within = np.empty_like(means)
-    means[0] = 1.0
-    within[0] = 0.0
+    if 0 in MEASURE_STEPS:
+        ti = MEASURE_STEPS.index(0)
+        means[ti] = 1.0
+        within[ti] = 0.0
     for q in range(Q_CONFIGS):
         state = core.vec_zero_state_mps(N)
         weight = 1.0
@@ -690,7 +742,9 @@ def validate():
     noise_1, noise_2, layers, observable = paper_objects()
     assert len(noise_1) == len(noise_2) == 111
     assert len(layers) == 4 * N_TROTTER
-    assert MEASURE_STEPS == (0, 4, 8, 12, 16, 20)
+    assert MEASURE_STEPS
+    assert tuple(sorted(set(MEASURE_STEPS))) == MEASURE_STEPS
+    assert 0 <= MEASURE_STEPS[0] <= MEASURE_STEPS[-1] <= N_TROTTER
     assert np.isclose(sum(FRAME), 1.0)
     assert observable.max_bond() == 1
     g1, g2 = core.gamma_pec(noise_1), core.gamma_pec(noise_2)
@@ -741,6 +795,7 @@ def validate():
     print(f"  circuit: {N_TROTTER} steps, {len(layers)} noisy CNOT sublayers")
     print(f"  frame: {FRAME}; shots: {Q_CONFIGS} x {SHOTS_PER_CONFIG:,}")
     print(f"  measurement steps: {MEASURE_STEPS}; noisy-state bond <= {NOISY_STATE_MAX_BOND}")
+    print(f"  PTM dtype: {np.dtype(core.PTM_DTYPE).name}; BLAS: {BLAS_NAME}")
 
 
 def draw_trotter_step(ax):
@@ -839,6 +894,13 @@ def plot_results(data, output_stem):
 def run_full(output_stem=OUTPUT_STEM, with_pec=False):
     """Launch the complete long-running reproduction."""
     validate()
+    if not np.issubdtype(core.PTM_DTYPE, np.floating):
+        raise RuntimeError(
+            "The full randomized-SVD run requires real float64 PTMs. "
+            f"This NumPy uses {BLAS_NAME!r}; Apple Accelerate's float64 "
+            "path is known to fail at depth. Use a macOS OpenBLAS environment "
+            "or run on Linux/OpenBLAS."
+        )
     noise_1, noise_2, layers, observable = paper_objects()
     cached_mpos = cache_unique_layer_mpos(layers)
     seed_sequence = np.random.SeedSequence(SEED)
@@ -849,19 +911,21 @@ def run_full(output_stem=OUTPUT_STEM, with_pec=False):
     ideal_state[0] = 1.0
     noisy_state = core.vec_zero_state_mps(N)
     m_dag = core.identity_mpo_phys4(N)
-    ideal = [1.0]
-    noisy = [1.0]
+    ideal = []
+    noisy = []
     tem_mean, tem_error = [], []
     raw_mean, raw_error = [], []
 
-    # Keep the t=0 anchor, then measure only at the requested four-step cadence.
-    rmean, rerr, tmean, terr = grouped_tem_measurement(
-        noisy_state, observable, observable, rng_tem
-    )
-    raw_mean.append(rmean)
-    raw_error.append(rerr)
-    tem_mean.append(tmean)
-    tem_error.append(terr)
+    if 0 in MEASURE_STEPS:
+        ideal.append(1.0)
+        noisy.append(1.0)
+        rmean, rerr, tmean, terr = grouped_tem_measurement(
+            noisy_state, observable, observable, rng_tem
+        )
+        raw_mean.append(rmean)
+        raw_error.append(rerr)
+        tem_mean.append(tmean)
+        tem_error.append(terr)
 
     print("Running TEM/reference arm ...", flush=True)
     checkpoint_started = time.perf_counter()
@@ -938,7 +1002,15 @@ def main():
     parser.add_argument("--with-pec", action="store_true",
                         help="with --run, also launch the especially expensive PEC arm")
     parser.add_argument("--output-stem", default=OUTPUT_STEM)
+    parser.add_argument("--steps", type=int, default=DEFAULT_N_TROTTER,
+                        help="number of Trotter steps (default: 20)")
+    parser.add_argument(
+        "--measure-steps", type=parse_measure_steps,
+        default=DEFAULT_MEASURE_STEPS,
+        help="comma-separated Trotter steps to measure (default: 0,4,8,12,16,20)",
+    )
     args = parser.parse_args()
+    configure_experiment(args.steps, args.measure_steps)
     if args.validate:
         validate()
     else:

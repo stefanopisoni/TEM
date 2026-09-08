@@ -91,5 +91,25 @@ else:
     print("  [FAIL] significant imaginary component was accepted")
     FAIL += 1
 
+chk("Accelerate selects validator-only complex128",
+    fig3._production_ptm_dtype("accelerate") is np.complex128, True, 1e-15)
+chk("OpenBLAS selects real float64",
+    fig3._production_ptm_dtype("scipy-openblas") is np.float64, True, 1e-15)
+
+fig3.configure_experiment(10, (1, 5, 10))
+chk("custom Trotter count", fig3.N_TROTTER, 10, 1e-15)
+if fig3.MEASURE_STEPS == (1, 5, 10):
+    print("  [ok ] custom measurement schedule")
+else:
+    print(f"  [FAIL] custom measurement schedule: {fig3.MEASURE_STEPS}")
+    FAIL += 1
+try:
+    fig3.configure_experiment(10, (1, 5, 5))
+except ValueError:
+    print("  [ok ] duplicate measurement steps are rejected")
+else:
+    print("  [FAIL] duplicate measurement steps were accepted")
+    FAIL += 1
+
 print("\n" + ("ALL PASS" if FAIL == 0 else f"{FAIL} FAILURES"))
 sys.exit(1 if FAIL else 0)
