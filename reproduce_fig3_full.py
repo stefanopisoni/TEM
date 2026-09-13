@@ -14,6 +14,12 @@ choice with the one stated in the paper:
 * measurements only at Trotter steps 0, 4, 8, 12, 16, and 20, and
 * the TEM data and its comparison with the paper's theoretical overhead.
 
+The ``.npz`` output also retains the sampled basis strings, per-configuration
+means and within-group sums of squares, the two separate contributions to
+Eq. (B.3), deterministic tensor-network expectations, bond dimensions, timing,
+and software/RNG metadata.  These diagnostics are small compared with the
+simulation and make rare-basis variance spikes auditable after the job ends.
+
 Importing this module is cheap and does not launch the experiment.  Commands:
 
     python reproduce_fig3_full.py --validate
@@ -23,16 +29,21 @@ Importing this module is cheap and does not launch the experiment.  Commands:
 The full run is deliberately explicit because it is long and memory hungry.
 The paper does not publish its Monte-Carlo seed, so the exact locations of the
 finite-sample dots cannot be bit-for-bit identical; the circuit, channels,
-sampling distributions, shot allocation, and error formula are identical.
+sampling distributions, shot allocation, and error formula follow the literal
+fixed-basis-per-circuit reading of its Fig. 3 caption.  Appendix B does not
+unambiguously state how often the TEM basis choice itself is refreshed.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.metadata
 import io
 import os
+import platform
 import re
+import subprocess
 import time
 
 import numpy as np
@@ -48,8 +59,10 @@ with contextlib.redirect_stdout(io.StringIO()):
 N = 10
 DEFAULT_N_TROTTER = 20
 DEFAULT_MEASURE_STEPS = (0, 4, 8, 12, 16, 20)
+DEFAULT_MEASUREMENT_PROTOCOL = "fixed-basis"
 N_TROTTER = DEFAULT_N_TROTTER
 MEASURE_STEPS = DEFAULT_MEASURE_STEPS
+MEASUREMENT_PROTOCOL = DEFAULT_MEASUREMENT_PROTOCOL
 H = 1.0
 J = 0.5236
 DT = 0.5
@@ -84,6 +97,16 @@ def configure_experiment(n_trotter, measure_steps):
     MEASURE_STEPS = measure_steps
 
 
+def configure_measurement_protocol(protocol):
+    """Select fixed-per-configuration or independently redrawn shot bases."""
+    global MEASUREMENT_PROTOCOL
+    if protocol not in ("fixed-basis", "per-shot"):
+        raise ValueError(
+            "measurement protocol must be 'fixed-basis' or 'per-shot'"
+        )
+    MEASUREMENT_PROTOCOL = protocol
+
+
 def parse_measure_steps(value):
     """Parse a comma-separated measurement schedule for argparse."""
     try:
@@ -104,6 +127,86 @@ def _numpy_blas_name():
 
 
 BLAS_NAME = _numpy_blas_name()
+
+
+def _package_version(name):
+    """Return an installed package version without making it a dependency."""
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "not-installed"
+
+
+def _git_metadata():
+    """Return the source revision and dirty flag, or explicit fallbacks."""
+    repo = os.path.dirname(os.path.abspath(__file__))
+    try:
+        commit = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "HEAD"], check=True,
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        dirty = bool(subprocess.run(
+            ["git", "-C", repo, "status", "--porcelain"], check=True,
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip())
+        return commit, dirty
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", False
+
+
+def runtime_metadata():
+    """Small, pickle-free metadata payload stored alongside every result."""
+    commit, dirty = _git_metadata()
+    return {
+        "metadata_schema_version": np.asarray(1, dtype=np.int64),
+        "measurement_protocol": np.asarray(MEASUREMENT_PROTOCOL),
+        "basis_draws_per_group": np.asarray(
+            1 if MEASUREMENT_PROTOCOL == "fixed-basis"
+            else SHOTS_PER_CONFIG,
+            dtype=np.int64,
+        ),
+        "basis_code_encoding": np.asarray(
+            "sum_q basis[q]*3**q, with 0=X,1=Y,2=Z"
+        ),
+        "noisy_error_protocol": np.asarray(
+            "Q binomial Z-parity batches evaluated with paper Eq. (B.3)"
+        ),
+        "basis_encoding": np.asarray("0=X,1=Y,2=Z"),
+        "b3_normalization": np.asarray("population; paper Eq. (B.3)"),
+        "rsvd_seed_policy": np.asarray(
+            "library/backend RNG; not explicitly controlled"
+        ),
+        "n_qubits": np.asarray(N, dtype=np.int64),
+        "n_trotter": np.asarray(N_TROTTER, dtype=np.int64),
+        "measure_steps": np.asarray(MEASURE_STEPS, dtype=np.int64),
+        "frame_probabilities": np.asarray(FRAME, dtype=float),
+        "q_configurations": np.asarray(Q_CONFIGS, dtype=np.int64),
+        "shots_per_configuration": np.asarray(
+            SHOTS_PER_CONFIG, dtype=np.int64
+        ),
+        "measurement_seed_entropy": np.asarray(SEED, dtype=np.int64),
+        "measurement_seed_spawn_keys": np.asarray(
+            [[0], [1], [2]], dtype=np.int64
+        ),
+        "tem_max_bond": np.asarray(TEM_MAX_BOND, dtype=np.int64),
+        "noisy_state_max_bond": np.asarray(
+            NOISY_STATE_MAX_BOND, dtype=np.int64
+        ),
+        "ptm_dtype": np.asarray(np.dtype(core.PTM_DTYPE).name),
+        "blas_name": np.asarray(BLAS_NAME),
+        "python_version": np.asarray(platform.python_version()),
+        "numpy_version": np.asarray(np.__version__),
+        "quimb_version": np.asarray(_package_version("quimb")),
+        "scipy_version": np.asarray(_package_version("scipy")),
+        "platform": np.asarray(platform.platform()),
+        "hostname": np.asarray(platform.node()),
+        "slurm_job_id": np.asarray(os.environ.get("SLURM_JOB_ID", "")),
+        "slurm_cpus_per_task": np.asarray(
+            os.environ.get("SLURM_CPUS_PER_TASK", "")
+        ),
+        "git_commit": np.asarray(commit),
+        "git_dirty": np.asarray(dirty),
+    }
 
 
 def _production_ptm_dtype(blas_name=BLAS_NAME):
@@ -621,38 +724,219 @@ def fixed_basis_xi(operator, duals, outcomes):
 def b3_from_samples(groups):
     """Eq. (B.3) for a dense array with shape (Q configurations, M shots)."""
     group_means = groups.mean(axis=1)
+    within_sse = np.square(groups - group_means[:, None]).sum(axis=1)
+    details = b3_details_from_summaries(group_means, within_sse)
+    return details["mean"], details["error"]
+
+
+def b3_details_from_summaries(group_means, within_sse):
+    """Eq. (B.3), retaining the quantities needed to audit its error bar."""
+    group_means = np.asarray(group_means, dtype=float)
+    within_sse = np.asarray(within_sse, dtype=float)
+    if group_means.shape != (Q_CONFIGS,) or within_sse.shape != (Q_CONFIGS,):
+        raise ValueError(
+            f"B.3 summaries must each have shape ({Q_CONFIGS},)"
+        )
     mean = float(group_means.mean())
-    within = float(np.square(groups - group_means[:, None]).sum())
-    between = float(np.square(group_means - mean).sum())
-    error = np.sqrt(within / (Q_CONFIGS * SHOTS_PER_CONFIG) ** 2
-                    + between / Q_CONFIGS ** 2)
-    return mean, float(error)
+    within_se2 = float(np.sum(within_sse)) / (
+        Q_CONFIGS * SHOTS_PER_CONFIG
+    ) ** 2
+    between_sse = np.square(group_means - mean)
+    between_se2 = float(np.sum(between_sse)) / Q_CONFIGS ** 2
+    flat_iid_se2 = (
+        float(np.sum(within_sse))
+        + SHOTS_PER_CONFIG * float(np.sum(between_sse))
+    ) / (Q_CONFIGS * SHOTS_PER_CONFIG) ** 2
+    return {
+        "mean": mean,
+        "error": float(np.sqrt(within_se2 + between_se2)),
+        "group_means": group_means.copy(),
+        "within_sse": within_sse.copy(),
+        "between_sse": between_sse,
+        "within_se2": within_se2,
+        "between_se2": between_se2,
+        "flat_iid_error": float(np.sqrt(flat_iid_se2)),
+    }
 
 
 def b3_from_summaries(group_means, within_sse):
     """Eq. (B.3) without retaining every shot."""
-    group_means = np.asarray(group_means, dtype=float)
-    mean = float(group_means.mean())
-    error = np.sqrt(float(np.sum(within_sse)) /
-                    (Q_CONFIGS * SHOTS_PER_CONFIG) ** 2
-                    + float(np.square(group_means - mean).sum()) /
-                    Q_CONFIGS ** 2)
-    return mean, float(error)
+    details = b3_details_from_summaries(group_means, within_sse)
+    return details["mean"], details["error"]
 
 
-def grouped_tem_measurement(rho, observable, mitigated_observable, rng):
-    """Paper's Q fixed basis configurations x M repeated shots protocol."""
+def _basis_histograms(configs):
+    """Count transverse weight and exact base-3 basis strings compactly."""
+    configs = np.asarray(configs, dtype=np.uint8)
+    xy_count = np.count_nonzero(configs != 2, axis=1)
+    xy_hist = np.bincount(xy_count, minlength=N + 1)
+    powers = np.power(3, np.arange(N, dtype=np.int64))
+    codes = configs.astype(np.int64) @ powers
+    config_counts = np.bincount(codes, minlength=3 ** N)
+    return xy_count, xy_hist, config_counts
+
+
+def grouped_tem_measurement_fixed_basis(
+        rho, observable, mitigated_observable, rng):
+    """The fixed-basis reading of the paper's Q x M measurement protocol."""
     raw = np.empty((Q_CONFIGS, SHOTS_PER_CONFIG), dtype=float)
     tem = np.empty_like(raw)
+    configs = np.empty((Q_CONFIGS, N), dtype=np.uint8)
     for q in range(Q_CONFIGS):
         bases = rng.choice(3, size=N, p=FRAME)
+        configs[q] = bases
         effects, duals = basis_local_data(bases)
         outcomes = fixed_basis_sampler(rho, effects, SHOTS_PER_CONFIG, rng)
         raw[q] = fixed_basis_xi(observable, duals, outcomes)
         tem[q] = fixed_basis_xi(mitigated_observable, duals, outcomes)
-    raw_mean, raw_error = b3_from_samples(raw)
-    tem_mean, tem_error = b3_from_samples(tem)
-    return raw_mean, raw_error, tem_mean, tem_error
+    raw_group_means = raw.mean(axis=1)
+    tem_group_means = tem.mean(axis=1)
+    raw_details = b3_details_from_summaries(
+        raw_group_means,
+        np.square(raw - raw_group_means[:, None]).sum(axis=1),
+    )
+    raw_details["sample_min"] = raw.min(axis=1)
+    raw_details["sample_max"] = raw.max(axis=1)
+    tem_details = b3_details_from_summaries(
+        tem_group_means,
+        np.square(tem - tem_group_means[:, None]).sum(axis=1),
+    )
+    tem_details["sample_min"] = tem.min(axis=1)
+    tem_details["sample_max"] = tem.max(axis=1)
+    xy_count, xy_hist, config_counts = _basis_histograms(configs)
+    xy_hist_by_group = np.zeros((Q_CONFIGS, N + 1), dtype=np.int64)
+    xy_hist_by_group[np.arange(Q_CONFIGS), xy_count] = 1
+    diagnostics = {
+        "basis_configs": configs,
+        "basis_xy_count": xy_count,
+        "basis_xy_hist": xy_hist,
+        "basis_xy_hist_by_group": xy_hist_by_group,
+        "basis_config_counts": config_counts,
+        "raw": raw_details,
+        "tem": tem_details,
+    }
+    return (raw_details["mean"], raw_details["error"],
+            tem_details["mean"], tem_details["error"], diagnostics)
+
+
+def build_projective_basis_sampler(rho):
+    """Precompute conditional sign sampling for independently drawn bases."""
+    effects = np.stack([
+        np.stack([
+            core.ptm.covector((core.I2 + sigma) / 2.0),
+            core.ptm.covector((core.I2 - sigma) / 2.0),
+        ])
+        for sigma in SIGMAS
+    ])
+    arrays = core.mps_to_lrp_arrays(rho, N)
+    projected = [
+        np.einsum("lrp,akp->aklr", array, effects)
+        for array in arrays
+    ]
+    identity = core.ptm.covector(core.I2)
+    identity_arrays = [
+        np.einsum("lrp,p->lr", array, identity) for array in arrays
+    ]
+    right = [None] * (N + 1)
+    right[N] = np.ones(1, dtype=complex)
+    for q in range(N - 1, -1, -1):
+        right[q] = identity_arrays[q] @ right[q + 1]
+    return projected, right
+
+
+def sample_random_basis_outcomes(projected, right, bases, rng):
+    """Sample signs for per-shot bases without evaluating all six outcomes."""
+    bases = np.asarray(bases, dtype=np.uint8)
+    n_shots = len(bases)
+    left = np.ones((n_shots, 1), dtype=complex)
+    signs = np.empty((n_shots, N), dtype=np.uint8)
+    for q in range(N):
+        next_left = np.empty((n_shots, projected[q].shape[-1]), dtype=complex)
+        for basis in range(3):
+            rows = np.flatnonzero(bases[:, q] == basis)
+            if rows.size == 0:
+                continue
+            tmp = np.einsum(
+                "sl,klr->skr", left[rows], projected[q][basis]
+            )
+            probs = np.clip((tmp @ right[q + 1]).real, 0.0, None)
+            norm = probs.sum(axis=1, keepdims=True)
+            if np.any(norm <= 0.0):
+                raise FloatingPointError("non-positive conditional probability")
+            probs /= norm
+            sign = (rng.random(rows.size) >= probs[:, 0]).astype(np.uint8)
+            signs[rows, q] = sign
+            next_left[rows] = tmp[np.arange(rows.size), sign]
+        left = next_left
+    return (2 * bases + signs).astype(np.int8, copy=False)
+
+
+def grouped_tem_measurement_per_shot(
+        rho, observable, mitigated_observable, rng):
+    """Redraw every qubit's local Pauli basis independently for every shot."""
+    projected, right = build_projective_basis_sampler(rho)
+    raw_kernel = core.build_xi_kernel(observable, N)
+    tem_kernel = core.build_xi_kernel(mitigated_observable, N)
+    raw_group_means = np.empty(Q_CONFIGS)
+    tem_group_means = np.empty(Q_CONFIGS)
+    raw_within_sse = np.empty(Q_CONFIGS)
+    tem_within_sse = np.empty(Q_CONFIGS)
+    raw_min = np.empty(Q_CONFIGS)
+    raw_max = np.empty(Q_CONFIGS)
+    tem_min = np.empty(Q_CONFIGS)
+    tem_max = np.empty(Q_CONFIGS)
+    xy_hist_by_group = np.zeros((Q_CONFIGS, N + 1), dtype=np.int64)
+    config_counts = np.zeros(3 ** N, dtype=np.int64)
+
+    for q in range(Q_CONFIGS):
+        bases = rng.choice(
+            3, size=(SHOTS_PER_CONFIG, N), p=FRAME
+        ).astype(np.uint8, copy=False)
+        outcomes = sample_random_basis_outcomes(projected, right, bases, rng)
+        raw = core.eval_xi(raw_kernel, outcomes)
+        tem = _real_estimator_values(core.eval_xi(tem_kernel, outcomes))
+        raw_group_means[q] = raw.mean()
+        tem_group_means[q] = tem.mean()
+        raw_within_sse[q] = np.square(raw - raw_group_means[q]).sum()
+        tem_within_sse[q] = np.square(tem - tem_group_means[q]).sum()
+        raw_min[q], raw_max[q] = raw.min(), raw.max()
+        tem_min[q], tem_max[q] = tem.min(), tem.max()
+        _xy_count, xy_hist, counts = _basis_histograms(bases)
+        xy_hist_by_group[q] = xy_hist
+        config_counts += counts
+
+    raw_details = b3_details_from_summaries(
+        raw_group_means, raw_within_sse
+    )
+    tem_details = b3_details_from_summaries(
+        tem_group_means, tem_within_sse
+    )
+    raw_details.update(sample_min=raw_min, sample_max=raw_max)
+    tem_details.update(sample_min=tem_min, sample_max=tem_max)
+    diagnostics = {
+        "basis_configs": np.empty((0, N), dtype=np.uint8),
+        "basis_xy_count": np.empty(0, dtype=np.uint8),
+        "basis_xy_hist": xy_hist_by_group.sum(axis=0),
+        "basis_xy_hist_by_group": xy_hist_by_group,
+        "basis_config_counts": config_counts,
+        "raw": raw_details,
+        "tem": tem_details,
+    }
+    return (raw_details["mean"], raw_details["error"],
+            tem_details["mean"], tem_details["error"], diagnostics)
+
+
+def grouped_tem_measurement(rho, observable, mitigated_observable, rng):
+    """Execute the selected basis-refresh protocol."""
+    if MEASUREMENT_PROTOCOL == "fixed-basis":
+        return grouped_tem_measurement_fixed_basis(
+            rho, observable, mitigated_observable, rng
+        )
+    if MEASUREMENT_PROTOCOL == "per-shot":
+        return grouped_tem_measurement_per_shot(
+            rho, observable, mitigated_observable, rng
+        )
+    raise AssertionError(f"unconfigured protocol {MEASUREMENT_PROTOCOL!r}")
 
 
 _PAULI_BITS = {"I": (0, 0), "X": (1, 0), "Y": (1, 1), "Z": (0, 1)}
@@ -727,14 +1011,27 @@ def run_pec(layers, observable, rng):
 def computational_noisy_errors(noisy_values, rng):
     """Unmitigated Z-parity errors with the same Q x M shot allocation."""
     errors = []
+    all_group_means = []
+    all_within_sse = []
+    all_within_se2 = []
+    all_between_se2 = []
     for parity in noisy_values:
         p = np.clip((1.0 + parity) / 2.0, 0.0, 1.0)
         counts = rng.binomial(SHOTS_PER_CONFIG, p, size=Q_CONFIGS)
         group_means = 2.0 * counts / SHOTS_PER_CONFIG - 1.0
         within = SHOTS_PER_CONFIG * (1.0 - group_means ** 2)
-        _mean, error = b3_from_summaries(group_means, within)
-        errors.append(error)
-    return np.asarray(errors)
+        details = b3_details_from_summaries(group_means, within)
+        errors.append(details["error"])
+        all_group_means.append(details["group_means"])
+        all_within_sse.append(details["within_sse"])
+        all_within_se2.append(details["within_se2"])
+        all_between_se2.append(details["between_se2"])
+    return np.asarray(errors), {
+        "group_means": np.asarray(all_group_means),
+        "within_sse": np.asarray(all_within_sse),
+        "within_se2": np.asarray(all_within_se2),
+        "between_se2": np.asarray(all_between_se2),
+    }
 
 
 def validate():
@@ -745,6 +1042,7 @@ def validate():
     assert MEASURE_STEPS
     assert tuple(sorted(set(MEASURE_STEPS))) == MEASURE_STEPS
     assert 0 <= MEASURE_STEPS[0] <= MEASURE_STEPS[-1] <= N_TROTTER
+    assert MEASUREMENT_PROTOCOL in ("fixed-basis", "per-shot")
     assert np.isclose(sum(FRAME), 1.0)
     assert observable.max_bond() == 1
     g1, g2 = core.gamma_pec(noise_1), core.gamma_pec(noise_2)
@@ -794,6 +1092,7 @@ def validate():
     print(f"  Table II: 111 rates, gamma_PEC={g2:.12f} (paper: 1.162)")
     print(f"  circuit: {N_TROTTER} steps, {len(layers)} noisy CNOT sublayers")
     print(f"  frame: {FRAME}; shots: {Q_CONFIGS} x {SHOTS_PER_CONFIG:,}")
+    print(f"  measurement protocol: {MEASUREMENT_PROTOCOL}")
     print(f"  measurement steps: {MEASURE_STEPS}; noisy-state bond <= {NOISY_STATE_MAX_BOND}")
     print(f"  PTM dtype: {np.dtype(core.PTM_DTYPE).name}; BLAS: {BLAS_NAME}")
 
@@ -904,8 +1203,9 @@ def run_full(output_stem=OUTPUT_STEM, with_pec=False):
     noise_1, noise_2, layers, observable = paper_objects()
     cached_mpos = cache_unique_layer_mpos(layers)
     seed_sequence = np.random.SeedSequence(SEED)
+    seed_children = seed_sequence.spawn(3)
     rng_tem, rng_pec, rng_noisy = [np.random.default_rng(s)
-                                   for s in seed_sequence.spawn(3)]
+                                   for s in seed_children]
 
     ideal_state = np.zeros(2 ** N, dtype=complex)
     ideal_state[0] = 1.0
@@ -915,45 +1215,89 @@ def run_full(output_stem=OUTPUT_STEM, with_pec=False):
     noisy = []
     tem_mean, tem_error = [], []
     raw_mean, raw_error = [], []
+    measurement_diagnostics = []
+    deterministic_tem = []
+    m_dag_bond = []
+    mitigated_observable_bond = []
+    noisy_state_bond = []
+    evolution_seconds = []
+    observable_build_seconds = []
+    deterministic_tem_seconds = []
+    measurement_seconds = []
+    evolution_since_measurement = 0.0
 
     if 0 in MEASURE_STEPS:
         ideal.append(1.0)
         noisy.append(1.0)
-        rmean, rerr, tmean, terr = grouped_tem_measurement(
+        measurement_started = time.perf_counter()
+        rmean, rerr, tmean, terr, diagnostics = grouped_tem_measurement(
             noisy_state, observable, observable, rng_tem
         )
+        measurement_seconds.append(time.perf_counter() - measurement_started)
         raw_mean.append(rmean)
         raw_error.append(rerr)
         tem_mean.append(tmean)
         tem_error.append(terr)
+        measurement_diagnostics.append(diagnostics)
+        deterministic_tem.append(1.0 + 0.0j)
+        m_dag_bond.append(m_dag.max_bond())
+        mitigated_observable_bond.append(observable.max_bond())
+        noisy_state_bond.append(noisy_state.max_bond())
+        evolution_seconds.append(0.0)
+        observable_build_seconds.append(0.0)
+        deterministic_tem_seconds.append(0.0)
 
     print("Running TEM/reference arm ...", flush=True)
     checkpoint_started = time.perf_counter()
     for li, layer in enumerate(layers):
+        evolution_started = time.perf_counter()
         ideal_state = advance_exact_statevector(ideal_state, layer)
         noisy_state = advance_noisy_state(noisy_state, layer)
         m_dag = advance_m_dagger(m_dag, layer, li, cached_mpos)
+        evolution_since_measurement += time.perf_counter() - evolution_started
         if (li + 1) % 4 != 0:
             continue
 
         t = (li + 1) // 4
         if t not in MEASURE_STEPS:
             continue
+        observable_started = time.perf_counter()
         mitigated_observable = m_dag.apply(
             observable, compress=True, max_bond=TEM_MAX_BOND,
             cutoff=0.0, method="rsvd"
         )
+        observable_build_seconds.append(
+            time.perf_counter() - observable_started
+        )
         ideal.append(exact_parity(ideal_state))
         noisy.append(core.expect_B_rho_tn(observable, noisy_state, N).real)
-        rmean, rerr, tmean, terr = grouped_tem_measurement(
+        deterministic_started = time.perf_counter()
+        deterministic_tem.append(
+            complex(core.expect_B_rho_tn(
+                mitigated_observable, noisy_state, N
+            ))
+        )
+        deterministic_tem_seconds.append(
+            time.perf_counter() - deterministic_started
+        )
+        measurement_started = time.perf_counter()
+        rmean, rerr, tmean, terr, diagnostics = grouped_tem_measurement(
             noisy_state, observable, mitigated_observable, rng_tem
         )
+        measurement_seconds.append(time.perf_counter() - measurement_started)
         raw_mean.append(rmean)
         raw_error.append(rerr)
         tem_mean.append(tmean)
         tem_error.append(terr)
+        measurement_diagnostics.append(diagnostics)
+        m_dag_bond.append(m_dag.max_bond())
+        mitigated_observable_bond.append(mitigated_observable.max_bond())
+        noisy_state_bond.append(noisy_state.max_bond())
+        evolution_seconds.append(evolution_since_measurement)
+        evolution_since_measurement = 0.0
         print(f"  step {t:2d}: ideal={ideal[-1]:+.6f} "
               f"noisy={noisy[-1]:+.6f} TEM={tmean:+.6f}+/-{terr:.3g} "
+              f"detTEM={deterministic_tem[-1].real:+.6f} "
               f"chi(M)={m_dag.max_bond()} "
               f"[{time.perf_counter()-checkpoint_started:.0f}s since checkpoint]",
               flush=True)
@@ -968,9 +1312,21 @@ def run_full(output_stem=OUTPUT_STEM, with_pec=False):
         pec_mean = np.full(len(MEASURE_STEPS), np.nan)
         pec_error = np.full(len(MEASURE_STEPS), np.nan)
 
-    noisy_error = computational_noisy_errors(noisy, rng_noisy)
+    noisy_error, noisy_diagnostics = computational_noisy_errors(
+        noisy, rng_noisy
+    )
+    noisy_single_shot_variance = np.maximum(1.0 - np.square(noisy), 0.0)
+    noisy_error_iid = np.sqrt(noisy_single_shot_variance / TOTAL_SHOTS)
+    noisy_error_b3_expectation = np.sqrt(noisy_single_shot_variance * (
+        (SHOTS_PER_CONFIG - 1)
+        / (Q_CONFIGS * SHOTS_PER_CONFIG ** 2)
+        + (Q_CONFIGS - 1)
+        / (Q_CONFIGS ** 2 * SHOTS_PER_CONFIG)
+    ))
     g_step = (core.gamma_pec(noise_1) * core.gamma_pec(noise_2)) ** 2
     t = np.asarray(MEASURE_STEPS, dtype=float)
+    raw_details = [d["raw"] for d in measurement_diagnostics]
+    tem_details = [d["tem"] for d in measurement_diagnostics]
     data = {
         "t": t,
         "ideal": ideal,
@@ -982,11 +1338,102 @@ def run_full(output_stem=OUTPUT_STEM, with_pec=False):
         "pec": pec_mean,
         "pec_error": pec_error,
         "noisy_error": noisy_error,
+        "noisy_error_iid": noisy_error_iid,
+        "noisy_error_b3_expectation": noisy_error_b3_expectation,
         "gamma_pec": g_step ** t,
         "gamma_tem_prediction": g_step ** (t / 2.0),
         "gamma_layer_1": np.asarray(core.gamma_pec(noise_1)),
         "gamma_layer_2": np.asarray(core.gamma_pec(noise_2)),
+        "basis_configs": np.asarray([
+            d["basis_configs"] for d in measurement_diagnostics
+        ], dtype=np.uint8),
+        "basis_xy_count": np.asarray([
+            d["basis_xy_count"] for d in measurement_diagnostics
+        ], dtype=np.uint8),
+        "raw_ic_group_means": np.asarray([
+            d["group_means"] for d in raw_details
+        ]),
+        "raw_ic_group_within_sse": np.asarray([
+            d["within_sse"] for d in raw_details
+        ]),
+        "raw_ic_group_sample_min": np.asarray([
+            d["sample_min"] for d in raw_details
+        ]),
+        "raw_ic_group_sample_max": np.asarray([
+            d["sample_max"] for d in raw_details
+        ]),
+        "raw_ic_b3_within_se2": np.asarray([
+            d["within_se2"] for d in raw_details
+        ]),
+        "raw_ic_b3_between_se2": np.asarray([
+            d["between_se2"] for d in raw_details
+        ]),
+        "raw_ic_flat_iid_error": np.asarray([
+            d["flat_iid_error"] for d in raw_details
+        ]),
+        "raw_ic_group_sample_min": np.asarray([
+            d["sample_min"] for d in raw_details
+        ]),
+        "raw_ic_group_sample_max": np.asarray([
+            d["sample_max"] for d in raw_details
+        ]),
+        "tem_group_means": np.asarray([
+            d["group_means"] for d in tem_details
+        ]),
+        "tem_group_within_sse": np.asarray([
+            d["within_sse"] for d in tem_details
+        ]),
+        "tem_group_sample_min": np.asarray([
+            d["sample_min"] for d in tem_details
+        ]),
+        "tem_group_sample_max": np.asarray([
+            d["sample_max"] for d in tem_details
+        ]),
+        "tem_b3_within_se2": np.asarray([
+            d["within_se2"] for d in tem_details
+        ]),
+        "tem_b3_between_se2": np.asarray([
+            d["between_se2"] for d in tem_details
+        ]),
+        "tem_flat_iid_error": np.asarray([
+            d["flat_iid_error"] for d in tem_details
+        ]),
+        "tem_group_sample_min": np.asarray([
+            d["sample_min"] for d in tem_details
+        ]),
+        "tem_group_sample_max": np.asarray([
+            d["sample_max"] for d in tem_details
+        ]),
+        "basis_xy_hist": np.asarray([
+            d["basis_xy_hist"] for d in measurement_diagnostics
+        ], dtype=np.int64),
+        "basis_xy_hist_by_group": np.asarray([
+            d["basis_xy_hist_by_group"] for d in measurement_diagnostics
+        ], dtype=np.int64),
+        "basis_config_counts": np.asarray([
+            d["basis_config_counts"] for d in measurement_diagnostics
+        ], dtype=np.int64),
+        "noisy_z_group_means": noisy_diagnostics["group_means"],
+        "noisy_z_group_within_sse": noisy_diagnostics["within_sse"],
+        "noisy_z_b3_within_se2": noisy_diagnostics["within_se2"],
+        "noisy_z_b3_between_se2": noisy_diagnostics["between_se2"],
+        "deterministic_tem": np.asarray(deterministic_tem),
+        "m_dag_bond": np.asarray(m_dag_bond, dtype=np.int64),
+        "mitigated_observable_bond": np.asarray(
+            mitigated_observable_bond, dtype=np.int64
+        ),
+        "noisy_state_bond": np.asarray(noisy_state_bond, dtype=np.int64),
+        "evolution_seconds_since_previous_measurement": np.asarray(
+            evolution_seconds
+        ),
+        "observable_build_seconds": np.asarray(observable_build_seconds),
+        "deterministic_tem_seconds": np.asarray(deterministic_tem_seconds),
+        "measurement_seconds": np.asarray(measurement_seconds),
     }
+    data.update(runtime_metadata())
+    data["measurement_seed_spawn_keys"] = np.asarray(
+        [s.spawn_key for s in seed_children], dtype=np.int64
+    )
     np.savez(output_stem + ".npz", **data)
     plot_results(data, output_stem)
     print(f"Saved {output_stem}.npz and {output_stem}.pdf")
@@ -1009,8 +1456,16 @@ def main():
         default=DEFAULT_MEASURE_STEPS,
         help="comma-separated Trotter steps to measure (default: 0,4,8,12,16,20)",
     )
+    parser.add_argument(
+        "--measurement-protocol",
+        choices=("fixed-basis", "per-shot"),
+        default=DEFAULT_MEASUREMENT_PROTOCOL,
+        help=("basis refresh cadence: fixed for each 10,000-shot group "
+              "or independently redrawn for every shot"),
+    )
     args = parser.parse_args()
     configure_experiment(args.steps, args.measure_steps)
+    configure_measurement_protocol(args.measurement_protocol)
     if args.validate:
         validate()
     else:
