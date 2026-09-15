@@ -30,11 +30,109 @@ sampled, which is the part that matters.  Distinct configurations are memoised,
 and since ~98% of draws are all-z the number of contractions is ~20, not 300.
 """
 
+from dataclasses import dataclass
+
 import numpy as np
+
+from . import estimator as _est
+from .basis import PTM
+from .povm import PauliFrame
 
 # Outcome ordering fixed by build_povm_frame: basis a in (X, Y, Z) = (0, 1, 2),
 # then (+, -).  So configuration letter a occupies outcome rows 2a and 2a+1.
 N_SIGNS = 2
+
+
+@dataclass(frozen=True)
+class GroupedEstimate:
+    """One finite-shot execution of the paper's grouped protocol."""
+
+    raw_mean: float
+    raw_error: float
+    tem_mean: float
+    tem_error: float
+    n_configs: int
+    shots_per_config: int
+
+    @property
+    def overhead(self):
+        return (self.tem_error / self.raw_error
+                if self.raw_error > 0.0 else np.nan)
+
+
+def error_from_samples(groups):
+    """Return ``(mean, error)`` from a dense ``(Q, M)`` shot array.
+
+    The error is exactly Eq. (B.3), including its population rather than
+    sample-variance normalisation.
+    """
+    groups = np.asarray(groups, dtype=float)
+    if groups.ndim != 2 or min(groups.shape) < 1:
+        raise ValueError("groups must have shape (Q, M) with Q,M >= 1")
+    means = groups.mean(axis=1)
+    within = np.square(groups - means[:, None]).sum(axis=1)
+    return error_from_summaries(means, within, groups.shape[1])
+
+
+def error_from_summaries(group_means, within_sse, shots_per_config):
+    """Eq. (B.3) without retaining all ``Q*M`` estimator values."""
+    means = np.asarray(group_means, dtype=float)
+    within = np.asarray(within_sse, dtype=float)
+    if means.ndim != 1 or within.shape != means.shape or means.size < 1:
+        raise ValueError("group means and within-SSE must be equal 1D arrays")
+    M, Q = int(shots_per_config), means.size
+    if M < 1:
+        raise ValueError("shots_per_config must be at least 1")
+    mean = float(means.mean())
+    error = np.sqrt(float(within.sum()) / (Q * M) ** 2
+                    + float(np.square(means - mean).sum()) / Q ** 2)
+    return mean, float(error)
+
+
+def grouped_measurement(state, raw_observable, tem_observable, n, frame,
+                        q_configs, shots_per_config, rng, rep=PTM,
+                        budget=_est.DEFAULT_BUDGET):
+    """Execute the paper's actual ``Q`` fixed-basis x ``M`` shots protocol.
+
+    A basis string is drawn once per configuration and held fixed for its
+    ``M`` shots.  The same physical outcomes are scored against the raw
+    observable and ``M^dag(A)``, so the comparison is paired exactly as it is
+    in an experiment.  Only per-configuration means and within-group sums of
+    squares are retained, keeping memory independent of ``Q*M``.
+    """
+    if not isinstance(frame, PauliFrame):
+        raise TypeError("grouped measurement requires a PauliFrame")
+    Q, M = int(q_configs), int(shots_per_config)
+    if Q < 1 or M < 1:
+        raise ValueError("q_configs and shots_per_config must be at least 1")
+
+    A_pi, right = _est.build_sampler(state, n, frame, rep)
+    k_raw = _est.build_xi_kernel(raw_observable, n, frame, rep)
+    k_tem = _est.build_xi_kernel(tem_observable, n, frame, rep)
+    configs = draw_configs(rng, n, frame.probs, (Q, n))
+    raw_means, tem_means = np.empty(Q), np.empty(Q)
+    raw_within, tem_within = np.empty(Q), np.empty(Q)
+
+    for q, bases in enumerate(configs):
+        # PauliFrame effects include p_a. Conditioning on the already-drawn
+        # basis divides that factor back out, leaving the two projectors.
+        sampler = [A_pi[s][2 * a:2 * a + 2] / frame.probs[int(a)]
+                   for s, a in enumerate(bases)]
+        outcomes = _est.sample_outcomes(
+            sampler, right, n, M, rng, budget=budget)
+        raw_kernel = [k_raw[s][2 * a:2 * a + 2]
+                      for s, a in enumerate(bases)]
+        tem_kernel = [k_tem[s][2 * a:2 * a + 2]
+                      for s, a in enumerate(bases)]
+        raw = _est.eval_xi(raw_kernel, outcomes, budget=budget)
+        tem = _est.eval_xi(tem_kernel, outcomes, budget=budget)
+        raw_means[q], tem_means[q] = raw.mean(), tem.mean()
+        raw_within[q] = np.square(raw - raw_means[q]).sum()
+        tem_within[q] = np.square(tem - tem_means[q]).sum()
+
+    raw_mean, raw_error = error_from_summaries(raw_means, raw_within, M)
+    tem_mean, tem_error = error_from_summaries(tem_means, tem_within, M)
+    return GroupedEstimate(raw_mean, raw_error, tem_mean, tem_error, Q, M)
 
 
 def conditional_moments(A_pi, BT_dual, cfg):

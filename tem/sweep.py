@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field, asdict
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -51,18 +51,35 @@ class SweepConfig:
     frame: Frame = field(default_factory=lambda: PauliFrame(PAPER_FRAME))
     sublayers_per_step: int = 4
     n_steps: Optional[int] = None          # default: all of the circuit
+    measure_steps: Optional[Tuple[int, ...]] = None  # default: t=0 and all steps
     paper_shots: int = 300 * 10_000
     tune_frame: bool = False               # re-optimise the frame per step
     weight_readout: bool = True
     b3_runs: int = 200
     b3_q: int = 300
     b3_m: int = 10_000
+    b3_mode: str = "conditional"          # or "sampled" for actual Q x M shots
     seed: int = 100
 
     @property
     def steps(self) -> List[int]:
         total = self.circuit.depth // self.sublayers_per_step
-        return list(range(1, (self.n_steps or total) + 1))
+        limit = self.n_steps or total
+        if limit < 1 or limit > total:
+            raise ValueError(f"n_steps must lie between 1 and {total}")
+        requested = (tuple(range(0, limit + 1)) if self.measure_steps is None
+                     else tuple(int(t) for t in self.measure_steps))
+        if not requested:
+            raise ValueError("measure_steps must contain at least one step")
+        if tuple(sorted(set(requested))) != requested:
+            raise ValueError("measure_steps must be unique and increasing")
+        if requested[0] < 0 or requested[-1] > limit:
+            raise ValueError(f"measure_steps must lie between 0 and {limit}")
+        return [t for t in requested if t > 0]
+
+    @property
+    def include_zero(self) -> bool:
+        return self.measure_steps is None or 0 in self.measure_steps
 
 
 @dataclass
@@ -73,6 +90,7 @@ class SweepPoint:
     ideal: float
     noisy: float
     tem: float
+    tem_exact: float
     trace: float
     bond_b: int
     bond_m: Optional[int]
@@ -112,7 +130,7 @@ def _zero_point(cfg, a0):
 
     Including it anchors the plot; without it the curve starts mid-fall.
     """
-    return SweepPoint(t=0, ideal=a0, noisy=a0, tem=a0, trace=1.0,
+    return SweepPoint(t=0, ideal=a0, noisy=a0, tem=a0, tem_exact=a0, trace=1.0,
                       bond_b=1, bond_m=None,
                       err_raw_exact=0.0, err_tem_exact=0.0,
                       overhead_exact=np.nan,
@@ -137,8 +155,10 @@ def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
     mm = _map.MitigationMap(cfg.circuit, plan, rep)
     frame = cfg.frame
 
-    points = [_zero_point(cfg, rep.expect(A, rep.zero_state(n), n).real)]
-    for t in cfg.steps:
+    wanted = set(cfg.steps)
+    points = ([_zero_point(cfg, rep.expect(A, rep.zero_state(n), n).real)]
+              if cfg.include_zero else [])
+    for t in range(1, max(wanted, default=0) + 1):
         t0 = time.perf_counter()
         lo, hi = (t - 1) * cfg.sublayers_per_step, t * cfg.sublayers_per_step
         for layer in cfg.circuit.layers[lo:hi]:
@@ -146,6 +166,9 @@ def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
             _map.apply_ops(noisy_state, layer.ops, plan.gate_split, rep)
             noisy_state = _map.apply_channel(noisy_state, layer.channel, n,
                                              plan.state, rep)
+
+        if t not in wanted:
+            continue
 
         e_ideal = rep.expect(A, ideal_state, n).real
         e_noisy = rep.expect(A, noisy_state, n).real
@@ -175,10 +198,25 @@ def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
 
         # the paper's protocol, on the same frame and the same B
         probs = frame.probs if isinstance(frame, PauliFrame) else PAPER_FRAME
-        b3r = _b3.study_overhead(A_pi, k_raw, k_tem, n, probs,
-                                 Q=cfg.b3_q, M=cfg.b3_m,
-                                 n_runs=cfg.b3_runs, seed=cfg.seed + t)
-        lo_hi = np.percentile(b3r["overhead"], [5, 95])
+        if cfg.b3_mode == "conditional":
+            b3r = _b3.study_overhead(A_pi, k_raw, k_tem, n, probs,
+                                     Q=cfg.b3_q, M=cfg.b3_m,
+                                     n_runs=cfg.b3_runs, seed=cfg.seed + t)
+            err_raw_b3 = float(np.median(b3r["err_raw"]))
+            err_tem_b3 = float(np.median(b3r["err_tem"]))
+            overhead_b3 = float(np.median(b3r["overhead"]))
+            lo_hi = np.percentile(b3r["overhead"], [5, 95])
+            e_tem_reported = e_tem
+        elif cfg.b3_mode == "sampled":
+            grouped = _b3.grouped_measurement(
+                noisy_state, A, B, n, frame, cfg.b3_q, cfg.b3_m,
+                np.random.default_rng(cfg.seed + t), rep)
+            err_raw_b3, err_tem_b3 = grouped.raw_error, grouped.tem_error
+            overhead_b3 = grouped.overhead
+            lo_hi = (overhead_b3, overhead_b3)
+            e_tem_reported = grouped.tem_mean
+        else:
+            raise ValueError("b3_mode must be 'conditional' or 'sampled'")
 
         checks = diag.merge(
             diag.check_trace(trace, chi=chi),
@@ -186,16 +224,17 @@ def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
                             exact_bond=diag.max_bond_possible(
                                 n, 4, operator=True)),
             diag.check_frame_condition(m1b.real, e_tem),
-            diag.check_resolvable(float(np.median(b3r["err_tem"])), e_tem))
+            diag.check_resolvable(err_tem_b3, e_tem))
 
         pt = SweepPoint(
-            t=t, ideal=e_ideal, noisy=e_noisy, tem=e_tem, trace=trace,
+            t=t, ideal=e_ideal, noisy=e_noisy, tem=e_tem_reported,
+            tem_exact=e_tem, trace=trace,
             bond_b=B.max_bond(), bond_m=mm.max_bond,
             err_raw_exact=err_raw_ex, err_tem_exact=err_tem_ex,
             overhead_exact=(sd_tem / sd_raw) if sd_raw > 0 else np.nan,
-            err_raw_b3=float(np.median(b3r["err_raw"])),
-            err_tem_b3=float(np.median(b3r["err_tem"])),
-            overhead_b3=float(np.median(b3r["overhead"])),
+            err_raw_b3=err_raw_b3,
+            err_tem_b3=err_tem_b3,
+            overhead_b3=overhead_b3,
             overhead_b3_lo=float(lo_hi[0]), overhead_b3_hi=float(lo_hi[1]),
             frame_p=probs[0] if isinstance(frame, PauliFrame) else None,
             seconds=time.perf_counter() - t0,
@@ -211,7 +250,7 @@ def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
 
 
 # --- persistence ------------------------------------------------------------
-_SCALARS = ("t", "ideal", "noisy", "tem", "trace", "bond_b", "bond_m",
+_SCALARS = ("t", "ideal", "noisy", "tem", "tem_exact", "trace", "bond_b", "bond_m",
             "err_raw_exact", "err_tem_exact", "overhead_exact",
             "err_raw_b3", "err_tem_b3", "overhead_b3",
             "overhead_b3_lo", "overhead_b3_hi", "frame_p", "seconds")

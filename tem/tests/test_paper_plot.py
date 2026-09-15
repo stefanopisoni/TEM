@@ -10,11 +10,13 @@ rendering and looking, which no assertion replaces.
 
 Run:  python3 -m tem.tests.test_paper_plot
 """
+import dataclasses
 import os
 import tempfile
 
 import matplotlib
 matplotlib.use("Agg")
+
 import numpy as np
 
 from tem import plot, reference, sweep
@@ -93,25 +95,37 @@ chk("<Z^10> == cos(2 h dt)^10",
 print("\nplot: the figure draws from records and from a cached npz alike")
 
 
+def _point_kwargs(t):
+    """One synthetic record, as a kwargs dict so its coverage is checkable."""
+    if t == 0:
+        return dict(t=0, ideal=1.0, noisy=1.0, tem=1.0, tem_exact=1.0,
+                    trace=1.0, bond_b=1, bond_m=None,
+                    err_raw_exact=0.0, err_tem_exact=0.0,
+                    overhead_exact=np.nan,
+                    err_raw_b3=0.0, err_tem_b3=0.0, overhead_b3=np.nan,
+                    overhead_b3_lo=np.nan, overhead_b3_hi=np.nan)
+    return dict(t=t, ideal=0.9 ** t, noisy=0.7 ** t, tem=0.9 ** t,
+                tem_exact=0.9 ** t, trace=1.0, bond_b=16, bond_m=64,
+                err_raw_exact=1e-4, err_tem_exact=1e-3 * t,
+                overhead_exact=10.0 ** t,
+                err_raw_b3=1e-4, err_tem_b3=2e-4 * t,
+                overhead_b3=1.3 ** t, overhead_b3_lo=1.2 ** t,
+                overhead_b3_hi=1.4 ** t, frame_p=0.001)
+
+
 def fake_points(nt=4):
     """A synthetic sweep record -- the figure must not need a real run."""
-    pts = [sweep.SweepPoint(t=0, ideal=1.0, noisy=1.0, tem=1.0, trace=1.0,
-                            bond_b=1, bond_m=None, err_raw_exact=0.0,
-                            err_tem_exact=0.0, overhead_exact=np.nan,
-                            err_raw_b3=0.0, err_tem_b3=0.0,
-                            overhead_b3=np.nan, overhead_b3_lo=np.nan,
-                            overhead_b3_hi=np.nan)]
-    for t in range(1, nt + 1):
-        pts.append(sweep.SweepPoint(
-            t=t, ideal=0.9 ** t, noisy=0.7 ** t, tem=0.9 ** t, trace=1.0,
-            bond_b=16, bond_m=64,
-            err_raw_exact=1e-4, err_tem_exact=1e-3 * t,
-            overhead_exact=10.0 ** t,
-            err_raw_b3=1e-4, err_tem_b3=2e-4 * t,
-            overhead_b3=1.3 ** t, overhead_b3_lo=1.2 ** t,
-            overhead_b3_hi=1.4 ** t, frame_p=0.001))
-    return pts
+    return [sweep.SweepPoint(**_point_kwargs(t)) for t in range(nt + 1)]
 
+
+# A field added to SweepPoint without a default used to break this fixture with
+# a bare TypeError from the constructor.  Name the gap instead.
+_required = {f.name for f in dataclasses.fields(sweep.SweepPoint)
+             if f.default is dataclasses.MISSING
+             and f.default_factory is dataclasses.MISSING}
+_missing = sorted(_required - set(_point_kwargs(1)))
+chk(f"fixture supplies every required SweepPoint field{'' if not _missing else ' -- missing ' + ', '.join(_missing)}",
+    not _missing)
 
 pts = fake_points()
 fig = plot.fig3(pts, gamma_pec_per_step=1.89, title="test")
