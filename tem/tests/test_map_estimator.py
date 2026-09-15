@@ -1,18 +1,16 @@
-"""Phase-3 extraction check: map, POVM and estimator reproduce the monolith.
+"""Invariants of the map and the estimator that no oracle can state for you.
 
-Same acceptance criterion as phase 2 -- the root script is the oracle, and
-every route must agree with it element for element.  The compression plan is
-``legacy_core``, which is exactly the script's scheme (post-hoc, one chi,
-exact SVD, cutoff 1e-12); quimb's implicit default was verified to equal
-``method="svd"`` bit for bit, so the two paths are directly comparable.
+Correctness against exact dense arithmetic lives in :mod:`tem.tests.test_dense`.
+What is checked here is the other half: the properties the implementation must
+have *for the same reason it exists* -- that carrying the mitigation map forward
+is not an approximation, that the three routes to the scalar agree, that the
+cutoff and not the bond is what limits accuracy at this size, that batching a
+sampler over shots changes nothing, and that the Hermiticity guard is scale
+aware rather than absolute.
 
 Run:  python3 -m tem.tests.test_map_estimator
 """
 import numpy as np
-
-from tem.tests._root import core as _core_factory
-
-core = _core_factory()
 
 from tem import channels as ch
 from tem import circuit as ci
@@ -25,15 +23,12 @@ from tem.compress import legacy_core
 
 np.seterr(all="ignore")
 FAIL = 0
-# Two regimes.  CHI/PLAN is the script's own scheme, deliberately truncating,
-# used for every monolith comparison -- agreeing there means both sides
-# truncate identically, which is the stronger claim.  PLAN_EXACT switches the
-# cutoff off so the three routes can be compared as physics rather than as
-# truncation; at n=4 the state bond is 16 and the map bond 256, so nothing is
-# capped and the only remaining error is round-off.
-N, STEPS, CHI = 4, 2, 24
-PLAN = legacy_core(CHI)
-PLAN_EXACT = legacy_core(256, cutoff=0.0)
+# At n = 4 a phys-4 MPO reaches bond 16^2 = 256 across the middle cut, so
+# PLAN leaves the mitigation map untruncated and the routes can be compared as
+# physics.  PLAN_TRUNC saturates deliberately, to exercise the capped regime.
+N, STEPS = 4, 2
+PLAN = legacy_core(256, cutoff=0.0)
+PLAN_TRUNC = legacy_core(24)
 
 
 def chk(name, got, want, tol=0.0):
@@ -58,161 +53,155 @@ def dense(o):
     return np.asarray(o.to_dense())
 
 
-# --- a shared circuit, built once, expressed both ways ----------------------
 rng = np.random.default_rng(5)
 ce = ch.appendix_o_generators(N, rng)
 co = ch.appendix_o_generators(N, rng)
 circ = ci.tfim_trotter(N, STEPS, 1.0, 0.5236, 0.5, ce, co)
-ref_layers = core.make_tfim_trotter_layers(
-    N, STEPS, 1.0, 0.5236, 0.5, ce.to_dicts(), co.to_dicts())
 obs = ob.global_z(N)
-terms = obs.pauli_strings(N)
-A_pkg = obs.as_mps(N, PTM)
-A_ref = core.vec_observable_mps(terms, N)
+A = obs.as_mps(N, PTM)
 
-print(f"n = {N}, {STEPS} Trotter steps -> depth {circ.depth}, chi = {CHI}\n")
+print(f"n = {N}, {STEPS} Trotter steps -> depth {circ.depth}\n")
 
-# --- forward evolution ------------------------------------------------------
-print("map: forward evolution")
-for noiseless in (True, False):
-    tag = "ideal" if noiseless else "noisy"
-    pkg = tmap.evolve(circ, PLAN, PTM, noiseless=noiseless)
-    ref = core.run_pipeline(ref_layers, N, CHI, noiseless=noiseless)
-    chk(f"evolve ({tag})", dense(pkg), dense(ref))
-
-noisy_pkg = tmap.evolve(circ, PLAN, PTM, noiseless=False)
-noisy_ref = core.run_pipeline(ref_layers, N, CHI, noiseless=False)
-ideal_pkg = tmap.evolve(circ, PLAN, PTM, noiseless=True)
-
-# --- the three mitigation routes -------------------------------------------
-print("\nmap: mitigation routes vs the monolith")
-chk("mitigate_state",
-    dense(tmap.mitigate_state(noisy_pkg, circ, PLAN, PTM)),
-    dense(core.mitigate_state(noisy_ref, ref_layers, N, CHI)))
-chk("apply_to_observable (direct)",
-    dense(tmap.apply_to_observable(A_pkg, circ, PLAN, PTM)),
-    dense(core.apply_M_dagger(A_ref, ref_layers, N, CHI)))
-chk("build_mpo (standalone M^dag)",
-    dense(tmap.build_mpo(circ, PLAN, PTM)),
-    dense(core.build_M_dag_mpo(ref_layers, N, CHI)))
-
-# --- carry-forward is not an approximation ----------------------------------
-print("\nmap: MitigationMap carry-forward == rebuilding from layer 1")
+# --- carrying M^dagger forward is not an approximation ----------------------
+print("map: MitigationMap carry-forward == rebuilding from layer 1")
 mm = tmap.MitigationMap(circ, PLAN, PTM)
 for d in range(1, circ.depth + 1):
     mm.extend_to(d)
-chk("extend_to(L) == build_mpo(L)", dense(mm.mpo), dense(tmap.build_mpo(circ, PLAN, PTM)))
-half = circ.depth // 2
-mm2 = tmap.MitigationMap(circ, PLAN, PTM).extend_to(half)
+chk("extend_to(L) one layer at a time == build_mpo",
+    dense(mm.mpo), dense(tmap.build_mpo(circ, PLAN, PTM)))
+mm2 = tmap.MitigationMap(circ, PLAN, PTM).extend_to(circ.depth // 2)
 mm2.extend_to(circ.depth)
 chk("extend in two jumps == one pass", dense(mm2.mpo), dense(mm.mpo))
+chk("extend_to is idempotent at the same depth",
+    dense(tmap.MitigationMap(circ, PLAN, PTM).extend_to(circ.depth)
+          .extend_to(circ.depth).mpo), dense(mm.mpo))
 chk("bond history recorded", [len(mm.bond_history) > 0], [True])
+chk("bond history is one entry per layer", [len(mm.bond_history)],
+    [circ.depth])
 chk("hit_cap is a bool", [isinstance(mm.hit_cap(), bool)], [True])
+chk("map bond reaches the exact 16^2 at n = 4", [mm.max_bond], [256])
+# hit_cap is bond >= cap, so here it fires even though nothing is lost: the
+# map's exact bond *is* 256.  Conservative by design -- it warns that the cap
+# is binding, not that error was necessarily incurred.
+chk("hit_cap fires when the bond equals the cap", [mm.hit_cap()], [True])
+chk("a cap above the exact bond clears it",
+    [tmap.MitigationMap(circ, legacy_core(512, cutoff=0.0), PTM)
+     .extend_to(circ.depth).hit_cap()], [False])
+chk("chi = 24 saturates too",
+    [tmap.MitigationMap(circ, PLAN_TRUNC, PTM).extend_to(circ.depth).hit_cap()],
+    [True])
 
-# --- the routes agree with each other ---------------------------------------
+# --- the three routes agree --------------------------------------------------
 print("\nmap: the three routes agree on the scalar (cutoff off, nothing capped)")
-nz = tmap.evolve(circ, PLAN_EXACT, PTM)
-idl = tmap.evolve(circ, PLAN_EXACT, PTM, noiseless=True)
-mit = tmap.mitigate_state(nz, circ, PLAN_EXACT, PTM)
-B_d = tmap.apply_to_observable(A_pkg, circ, PLAN_EXACT, PTM)
-B_m = PLAN_EXACT.observable.apply(tmap.build_mpo(circ, PLAN_EXACT, PTM), A_pkg)
-e_state = PTM.expect(A_pkg, mit, N).real
+nz = tmap.evolve(circ, PLAN, PTM)
+idl = tmap.evolve(circ, PLAN, PTM, noiseless=True)
+mit = tmap.mitigate_state(nz, circ, PLAN, PTM)
+B_d = tmap.apply_to_observable(A, circ, PLAN, PTM)
+B_m = PLAN.observable.apply(tmap.build_mpo(circ, PLAN, PTM), A)
+e_state = PTM.expect(A, mit, N).real
 e_direct = PTM.expect(B_d, nz, N).real
 e_mpo = PTM.expect(B_m, nz, N).real
-e_ideal = PTM.expect(A_pkg, idl, N).real
+e_ideal = PTM.expect(A, idl, N).real
 chk("state-side == obs-side direct", [e_state], [e_direct], tol=1e-11)
 chk("obs-side direct == obs-side MPO", [e_direct], [e_mpo], tol=1e-11)
 chk("TEM recovers the ideal value", [e_state], [e_ideal], tol=1e-11)
 chk("Tr[rho_noisy] == 1",
     [PTM.expect(PTM.identity_functional(N), nz, N).real], [1.0], tol=1e-11)
 chk("unmitigated is biased away from ideal",
-    [abs(PTM.expect(A_pkg, nz, N).real - e_ideal) > 1e-3], [True])
+    [abs(PTM.expect(A, nz, N).real - e_ideal) > 1e-3], [True])
 
 print("\nmap: cutoff, not bond, dominates the error at depth")
-# The root script defaults to cutoff=1e-12; reproduce_fig3_full.py uses 0.0.
-# With no bond cap active this is the ONLY approximation left, and it is not
-# negligible: it costs ~5e-7 in Tr[rho] here, at depth 8 on 4 qubits.
+# With no bond cap active the cutoff is the ONLY approximation left, and it is
+# not negligible: it costs ~5e-7 in Tr[rho] here, at depth 8 on 4 qubits.
 seen = []
 for cut in (1e-12, 1e-15, 0.0):
     pl = legacy_core(256, cutoff=cut)
     seen.append(abs(PTM.expect(PTM.identity_functional(N),
                                tmap.evolve(circ, pl, PTM), N).real - 1.0))
-chk("smaller cutoff -> smaller Tr defect", [seen == sorted(seen, reverse=True)],
-    [True])
+chk("smaller cutoff -> smaller Tr defect",
+    [seen == sorted(seen, reverse=True)], [True])
 chk("cutoff=1e-12 defect is >> round-off", [seen[0] > 1e-9], [True])
 chk("cutoff=0 reaches round-off", [seen[2] < 1e-12], [True])
 
-# --- POVM frames ------------------------------------------------------------
-print("\npovm: frames match build_povm_frame")
-for kind, probs in (("sic", None), ("pauli", (1 / 3, 1 / 3, 1 / 3)),
-                    ("pauli", povm.PAPER_FRAME)):
-    f = povm.build_frame(kind, probs if probs else povm.PAPER_FRAME)
-    eff, dua = core.build_povm_frame(kind, probs if probs else povm.PAPER_FRAME)
-    tag = kind if kind == "sic" else f"pauli {probs}"
-    chk(f"effects {tag}", f.effects, eff)
-    chk(f"duals   {tag}", f.duals, dua)
+# --- POVM frames -------------------------------------------------------------
+print("\npovm: frames are valid and their variance factors are the documented ones")
+for f in (povm.paper_frame(), povm.SICFrame(),
+          povm.PauliFrame((1 / 3, 1 / 3, 1 / 3))):
     f.validate()
-chk("paper frame variance factor Z", [povm.paper_frame().variance_factors()["Z"]],
-    [1 / 0.998], tol=1e-12)
-chk("paper frame variance factor X", [povm.paper_frame().variance_factors()["X"]],
-    [1000.0], tol=1e-9)
+    chk(f"{f.name} completeness + frame condition",
+        [max(f.completeness_defect(), f.frame_defect())], [0.0], tol=1e-12)
+chk("paper frame variance factor Z",
+    [povm.paper_frame().variance_factors()["Z"]], [1 / 0.998], tol=1e-12)
+chk("paper frame variance factor X",
+    [povm.paper_frame().variance_factors()["X"]], [1000.0], tol=1e-9)
 chk("sic variance factors are all 3",
     list(povm.SICFrame().variance_factors().values()), [3.0] * 3, tol=1e-12)
-chk("symmetric_frame(p) sums to 1", [sum(povm.symmetric_frame(0.05).probs)], [1.0],
-    tol=1e-15)
+chk("symmetric_frame(p) sums to 1",
+    [sum(povm.symmetric_frame(0.05).probs)], [1.0], tol=1e-15)
+try:
+    povm.PauliFrame((0.0, 0.5, 0.5))
+except ValueError:
+    print("  ok    p_a = 0 is rejected as non-IC                     exact")
+else:
+    print("  FAIL  p_a = 0 was accepted")
+    FAIL += 1
 
-# --- estimator kernels ------------------------------------------------------
-print("\nestimator: kernels match the monolith")
+# --- estimator: determinism, batching, diagnostics ---------------------------
+print("\nestimator: sampling is a pure function of its seed")
 frame = povm.paper_frame()
-core.PI, core.DUAL = core.build_povm_frame("pauli", povm.PAPER_FRAME)
-core.N_OUTCOMES = len(core.PI)
+A_pi, R = est.build_sampler(nz, N, frame, PTM)
+B_mpo = mm.observable(A)
+k_tem = est.build_xi_kernel(B_mpo, N, frame, PTM)
+ks_a = est.sample_outcomes(A_pi, R, N, 5000, np.random.default_rng(99))
+ks_b = est.sample_outcomes(A_pi, R, N, 5000, np.random.default_rng(99))
+chk("same seed -> same shots", ks_a, ks_b)
+chk("outcomes in range",
+    [int(ks_a.min()) >= 0 and int(ks_a.max()) < len(frame)], [True])
+chk("shot array shape", list(ks_a.shape), [5000, N])
 
-api_p, R_p = est.build_sampler(noisy_pkg, N, frame, PTM)
-api_r, R_r = core.build_povm_sampler(noisy_ref, N)
-flat = lambda xs: np.concatenate([np.ravel(x) for x in xs])
-chk("build_sampler A_pi", flat(api_p), flat(api_r))
-chk("build_sampler R", flat(R_p[:-1]), flat(R_r[:-1]))
-B_mpo = mm.observable(A_pkg)          # truncating plan, matches core
-k_p = est.build_xi_kernel(B_mpo, N, frame, PTM)
-k_r = core.build_xi_kernel(B_mpo, N)
-chk("build_xi_kernel", flat(k_p), flat(k_r))
-
-print("\nestimator: sampling and evaluation")
-ks_p = est.sample_outcomes(api_p, R_p, N, 5000, np.random.default_rng(99))
-ks_r = core.sample_outcomes_tn(api_r, R_r, N, 5000, np.random.default_rng(99))
-chk("sample_outcomes (same seed)", ks_p, ks_r)
-chk("eval_xi", est.eval_xi(k_p, ks_p), core.eval_xi(k_r, ks_r))
-chk("outcomes in range", [int(ks_p.min()) >= 0 and int(ks_p.max()) < len(frame)],
-    [True])
-
-print("\nestimator: exact moments replace sampling the variance")
-m1_p, m2_p = est.exact_moments(api_p, k_p, N)
-m1_r, m2_r = core.exact_xi_moments(api_r, k_r, N)
-chk("exact_moments E[xi]", [m1_p.real], [m1_r.real])
-chk("exact_moments E[xi^2]", [m2_p.real], [m2_r.real])
-chk("E[xi] == Tr[B rho]  (frame condition)", [m1_p.real],
-    [PTM.expect(B_mpo, noisy_pkg, N).real], tol=1e-9)
-sd_p = est.exact_sd(frame, B_mpo, noisy_pkg, N, PTM)
-sd_r = core.exact_sd(povm.PAPER_FRAME, B_mpo, noisy_ref, N)
-chk("exact_sd", [sd_p], [sd_r], tol=1e-9)
-chk("exact_sd > 0", [sd_p > 0], [True])
+print("\nestimator: batching over shots changes nothing")
+b_small = est.MemoryBudget(1024)
+ks_batched = est.sample_outcomes(A_pi, R, N, 500, np.random.default_rng(7),
+                                 budget=b_small)
+chk("batched sampling has the right shape", list(ks_batched.shape), [500, N])
+chk("batched eval_xi == unbatched",
+    est.eval_xi(k_tem, ks_a[:500], budget=b_small),
+    est.eval_xi(k_tem, ks_a[:500]))
 
 print("\nestimator: exact_sd takes a frame argument, rebinding no globals")
-sds = [est.exact_sd(povm.symmetric_frame(p), B_mpo, noisy_pkg, N, PTM)
+m1, m2 = est.exact_moments(A_pi, k_tem, N)
+chk("E[xi] == Tr[B rho]  (frame condition)",
+    [m1.real], [PTM.expect(B_mpo, nz, N).real], tol=1e-9)
+chk("exact_sd == sqrt(E[xi^2] - E[xi]^2)",
+    [est.exact_sd(frame, B_mpo, nz, N, PTM)],
+    [np.sqrt(max(m2.real - m1.real ** 2, 0.0))], tol=1e-9)
+sds = [est.exact_sd(povm.symmetric_frame(p), B_mpo, nz, N, PTM)
        for p in (0.001, 0.05, 0.2)]
-chk("three frames evaluated in a loop", [len(sds), all(s > 0 for s in sds)],
-    [3, True])
+chk("three frames evaluated in a loop",
+    [len(sds), all(s > 0 for s in sds)], [3, True])
 chk("frame choice changes the sd", [len(set(np.round(sds, 12))) == 3], [True])
 
-print("\nestimator: memory budget and tail diagnostic")
-b_small = est.MemoryBudget(1024)
-ks_b = est.sample_outcomes(api_p, R_p, N, 500, np.random.default_rng(7),
-                           budget=b_small)
-chk("batched sampling has the right shape", list(ks_b.shape), [500, N])
-chk("batched eval_xi matches unbatched",
-    est.eval_xi(k_p, ks_p[:500], budget=b_small), est.eval_xi(k_p, ks_p[:500]))
-tc = est.tail_concentration(est.eval_xi(k_p, ks_p))
+print("\nestimator: the tail diagnostic")
+tc = est.tail_concentration(est.eval_xi(k_tem, ks_a))
 chk("tail_concentration in [0, 1]", [0.0 <= tc <= 1.0], [True])
+chk("a flat sample is not tail-concentrated",
+    [est.tail_concentration(np.ones(10_000)) < 0.01], [True])
+chk("one spike is tail-concentrated",
+    [est.tail_concentration(np.concatenate([[1e6], np.ones(9999)])) > 0.9],
+    [True])
+
+print("\nestimator: the Hermiticity guard is scale aware")
+chk("scale-relative roundoff is projected to real",
+    est._real_estimator_values(np.array([1.0e9 + 1.0e-3j])), [1.0e9])
+chk("a real array passes through untouched",
+    est._real_estimator_values(np.array([1.0, -2.0])), [1.0, -2.0])
+try:
+    est._real_estimator_values(np.array([1.0 + 1.0e-4j]))
+except ValueError:
+    print("  ok    significant imaginary component is rejected     exact")
+else:
+    print("  FAIL  significant imaginary component was accepted")
+    FAIL += 1
 
 print("\n" + ("ALL PASS" if FAIL == 0 else f"{FAIL} FAILURES"))
 raise SystemExit(1 if FAIL else 0)

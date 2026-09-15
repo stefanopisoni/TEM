@@ -126,17 +126,27 @@ The full run checkpoints to `*.partial.npz` after every step.
 
 ## Still at the root
 
-`test_tem_mpo_SPL_TN.py` and `reproduce_fig3_full.py` are untouched and remain
-the reference implementation. `tem/tests/_root.py` imports the former as the
-phase-2/3 oracle — that is a read, not a dependency: no module under `tem/`
-imports anything outside the package. Retiring the monolith is a decision for
-you, not a step the package needs.
+`test_tem_mpo_SPL_TN.py` and `reproduce_fig3_full.py` are untouched. The test
+suite no longer reads them: the oracle is now `tem/tests/dense.py`, a dense
+from-scratch implementation that imports nothing from `tem`. Nothing under
+`tem/` — source or tests — depends on anything outside the package.
+
+What the root scripts still hold that the package does not: the unmitigated
+arm's direct Z-basis shot error, PEC averaged over trajectories into a plotted
+series, and the Fig. 3(a) circuit diagram.
 
 ## Tests
 
 ```bash
-python3 -m tem.tests.run_all     # 8 modules, no pytest required
+python3 -m tem.tests.run_all     # 9 modules, no pytest required
 ```
+
+`test_dense` is the one that matters most, and it runs first. Every other
+module compares a tensor network with a tensor network, which cannot catch a
+shared misconception; `test_dense` propagates density matrices, applies noise
+as `rho -> w rho + (1-w) P rho P` one generator at a time, builds the
+mitigation map as a `4^n x 4^n` Pauli-basis matrix, and obtains the shadow
+moments by enumerating all `K^n` POVM outcomes and summing.
 
 ## Why `compress` exists
 

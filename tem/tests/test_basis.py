@@ -1,25 +1,20 @@
 """Validate the PTM basis two independent ways.
 
 Every PTM object is built both directly (from its defining trace formula) and
-by similarity transform from the vec-basis object the pipeline already uses.
+by similarity transform from the vec-basis object the pipeline also supports.
 A convention error shows up as a disagreement between the two rather than as
 a silently wrong pipeline.
+
+The vec-basis side comes from :mod:`tem.tests.dense`, which derives it by a
+different route (regrouping ``kron(U, U*)``) and imports nothing from ``tem``.
+So the two constructions being compared share no code at all.
 """
 
-import os, sys
+import sys
 import numpy as np
 
-from tem.tests._root import core
-
-tem = core()
 from tem import basis as ptm
-
-# This file transforms the *vec-basis* objects into PTM and checks them against
-# ptm.py's direct constructions, so the reference side must be pinned to "vec".
-# gate_super_1q / gate_super_2q dispatch on REPRESENTATION, and leaving it at
-# the module default would hand back an already-PTM matrix to be transformed a
-# second time.
-tem.REPRESENTATION = "vec"
+from tem.tests import dense as D
 
 rng = np.random.default_rng(5)
 FAIL = 0
@@ -53,16 +48,23 @@ for _ in range(4):
     U = rand_u(2)
     R = ptm.super_1q(U)
     chk("Tr formula == S kron(U,U*) S^-1", R,
-        ptm.from_vec_super(tem.gate_super_1q(U)))
+        ptm.from_vec_super(D.vec_super_1q(U)))
     chk("  R is orthogonal (R R^T = I)", R @ R.T, np.eye(4))
 chk("super_1q(I) == I", ptm.super_1q(np.eye(2, dtype=complex)), np.eye(4))
+
+print("\nthe vec-basis reference agrees with the package's own vec route")
+_u1, _u2 = rand_u(2), rand_u(4)
+chk("dense.vec_super_1q == VEC.gate_1q", D.vec_super_1q(_u1),
+    ptm.VEC.gate_1q(_u1))
+chk("dense.vec_super_2q == VEC.gate_2q", D.vec_super_2q(_u2),
+    np.asarray(ptm.VEC.gate_2q(_u2)))
 
 print("\n2-qubit unitary superoperator")
 for _ in range(3):
     U2 = rand_u(4)
     G = ptm.super_2q(U2)
     G_sim = ptm.from_vec_super(
-        tem.gate_super_2q(U2).reshape(16, 16), n_sites=2).reshape(4, 4, 4, 4)
+        D.vec_super_2q(U2).reshape(16, 16), n_sites=2).reshape(4, 4, 4, 4)
     chk("Tr formula == similarity transform", G, G_sim)
     chk("  orthogonal as a 16x16", G.reshape(16, 16) @ G.reshape(16, 16).T,
         np.eye(16))
@@ -75,8 +77,7 @@ print("\nSPL noise is diagonal in this basis")
 for p in (1, 2, 3):
     for lam in (0.001, 0.05, 0.3):
         w = 0.5 * (1.0 + np.exp(-2 * lam))
-        Lam_vec = w * np.eye(4) + (1 - w) * tem.pauli_super(tem.PAULI[
-            ptm.LABELS[p]])
+        Lam_vec = w * np.eye(4) + (1 - w) * D.vec_pauli_super(D.SIGMA[p])
         R = ptm.from_vec_super(Lam_vec)
         chk(f"Lambda({ptm.LABELS[p]}, lam={lam}) == diag(spl_diagonal)",
             R, np.diag(ptm.spl_diagonal(p, w)))

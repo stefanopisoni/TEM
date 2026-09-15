@@ -10,10 +10,6 @@ Run:  python3 -m tem.tests.test_sweep
 """
 import numpy as np
 
-from tem.tests._root import core as _core_factory
-
-core = _core_factory()
-
 from tem import channels as ch
 from tem import circuit as ci
 from tem import diagnostics as diag
@@ -23,7 +19,7 @@ from tem import observable as ob
 from tem import povm
 from tem import reference as rf
 from tem import sweep as sw
-from tem.basis import PTM
+from tem.basis import PTM, VEC
 from tem.compress import legacy_core
 
 np.seterr(all="ignore")
@@ -116,9 +112,14 @@ chk("merge collects every message",
 noisy = tmap.evolve(circ, plan, PTM)
 mm = tmap.MitigationMap(circ, plan, PTM).extend_to(circ.depth)
 B = mm.observable(A)
-chk("pauli_arrays matches the monolith",
-    np.concatenate([np.ravel(x) for x in diag.pauli_arrays(B, N, PTM)]),
-    np.concatenate([np.ravel(x) for x in core.pauli_arrays(B, N)]))
+# In PTM the MPS already holds c_P, so the readout is a pass-through; in the
+# vec basis it is a per-site change of basis.  Checking the two against each
+# other is what makes a convention error in that transform visible.
+flat = lambda xs: np.concatenate([np.ravel(x) for x in xs])
+chk("pauli_arrays: vec route == ptm route",
+    flat(diag.pauli_arrays(VEC.observable(obs.pauli_strings(N), N), N, VEC)),
+    flat(diag.pauli_arrays(PTM.observable(obs.pauli_strings(N), N), N, PTM)),
+    tol=1e-12)
 
 rep_ = diag.weight_report(B, noisy, A, N, povm.paper_frame(), PTM)
 chk("weight report is Hermitian-clean", [rep_.im_fraction < 1e-10], [True])

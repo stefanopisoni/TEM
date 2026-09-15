@@ -8,12 +8,16 @@ runner reports a summary and exits non-zero if any module failed.  No pytest.
 import subprocess
 import sys
 
+# test_dense comes first: it is the one module that checks the package against
+# exact dense arithmetic rather than against another tensor network, so if the
+# conventions are wrong everything after it is measuring the wrong thing.
 MODULES = [
+    "tem.tests.test_dense",
     "tem.tests.test_compress",
     "tem.tests.test_basis",
+    "tem.tests.test_primitives",
     "tem.tests.test_weights",
     "tem.tests.test_b3",
-    "tem.tests.test_extraction",
     "tem.tests.test_map_estimator",
     "tem.tests.test_sweep",
     "tem.tests.test_paper_plot",
