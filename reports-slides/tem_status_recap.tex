@@ -36,6 +36,8 @@
   xleftmargin=0.4em, xrightmargin=0.4em,
 }
 
+\emergencystretch=2em
+
 \newcommand{\Tr}{\operatorname{Tr}}
 \newcommand{\vecop}[1]{\mathrm{vec}(#1)}
 \newcommand{\ok}[1]{\textcolor{cOk}{#1}}
@@ -44,25 +46,27 @@
 
 \title{\textbf{Tensor-Network Error Mitigation}\\[2mm]
        \large Project status, key implementation choices,\\
-       and the design of the next library}
+       and the library as built}
 \author{Stefano Pisoni}
-\date{2 September 2026 \quad---\quad branch \code{feat/paper-tfim-circuit}}
+\date{13 September 2026 \quad---\quad branch \code{feat/tem-library-v0}}
 
 \begin{document}
 \maketitle
 
 \begin{abstract}
 \noindent
-This note records the state of the TEM implementation as of commit
-\code{94a7c21}, the design decisions that got it there, and the open
-discrepancies. It then compares the live research script
-\code{test\_tem\_mpo\_SPL\_TN.py} against the earlier general-purpose package
-\code{tem\_library\_2/}, and proposes an architecture for a successor library
-that keeps what the script learned and discards what the old package got
-wrong. The short version: the two codebases implement the \emph{same
-recursion} and almost nothing else in common; the old package is dense and
-non-scalable by construction, and its bond-dimension truncation does not
-truncate a bond dimension at all.
+This note records the state of the TEM implementation, the design decisions
+that got it there, and the open questions. Two things changed since the
+September~2 version. First, the research script has been extracted into a
+tested package, \code{tem/}, which now carries the whole pipeline in the
+Pauli-transfer-matrix basis. Second, and more consequentially, the measurement
+overhead is now computed two ways --- by the paper's own Eq.~(B.3) protocol and
+by exact contraction of $\mathbb{E}[\xi^2]$ --- and \textbf{they disagree by up
+to nine orders of magnitude}. The disagreement is not a bug: Eq.~(B.3) draws
+$Q=300$ measurement bases, and the variance of $B=\mathcal{M}^\dagger(A)$ lives
+in Pauli strings that $300$ draws essentially never sample. That finding, its
+evidence, and its consequences for what TEM actually costs are the centre of
+this document.
 \end{abstract}
 
 \tableofcontents
@@ -78,24 +82,29 @@ The goal is to reproduce and extend Filippov \emph{et al.},
 expectation values at sampling overhead $\gamma \sim e^{\varepsilon L}$ ---
 quadratically better than PEC's $e^{2\varepsilon L}$.
 
-The repository holds two codebases that do not import each other:
+The repository now holds one live line and one oracle:
 
 \begin{itemize}[leftmargin=1.4em]
-\item \code{test\_tem\_mpo\_SPL\_TN.py} --- the live research line. Fully
-      tensor-network, $\sim$1560 lines, \code{quimb} backed. \textbf{No step on the
-      critical path is $4^n$ or $4^{|\mathrm{supp}|}$.} Bond dimension $\chi$
-      is the only remaining cost knob.
-\item \code{tem\_library\_2/} --- an earlier general-purpose pure-numpy package
-      (\code{Circuit}/\code{NoiseModel}/PTM/\code{ICPOVM}/\code{TEM}/\code{TEMPipeline},
-      $\sim$3150 lines of source plus a 974-line suite, 69/69 passing). It builds
-      the mitigation map as a \emph{dense} $4^n\!\times\!4^n$ PTM and is
-      therefore usable only to $n \approx 5$--$6$. Superseded; see
+\item \code{tem/} --- the library. 31 modules, ${\sim}5150$ lines including
+      tests and examples, \code{quimb} backed, no dependency outside
+      numpy/scipy/quimb/matplotlib. Everything on the critical path is a
+      tensor network: \textbf{no step is $4^n$ or $4^{|\mathrm{supp}|}$.} Bond
+      dimension $\chi$ is the only cost knob.
+\item \code{test\_tem\_mpo\_SPL\_TN.py} --- the original research script,
+      ${\sim}1870$ lines. Retained deliberately: it is the \emph{oracle} the
+      package's tests check against, and it still holds a few arms the package
+      does not (\S\ref{sec:gaps}). Not yet retired.
+\item \code{tem\_library\_2/} --- the earlier dense pure-numpy package.
+      Superseded and no longer developed; the short retrospective is
       \S\ref{sec:compare}.
 \end{itemize}
 
-As of this commit the paper's Fig.~3 setup runs end to end at $n=10$ and
-5~Trotter steps with $\chi = 400$. \ok{The dynamics reproduce the paper.}
-\bad{The measurement overhead does not} --- see \S\ref{sec:open}.
+\paragraph{Status in one line.}
+\ok{\textbf{The dynamics reproduce the paper exactly}} at $n=10$, $5$ Trotter
+steps, $\chi = 400$. \ok{\textbf{The Fig.~3c overhead now also reproduces}} ---
+but only because we compute it the way the paper does, and \bad{\textbf{that
+way is demonstrably blind to the variance that is actually there}}
+(\S\ref{sec:open}).
 
 % ============================================================================
 \section{The algorithm as implemented}
@@ -119,78 +128,82 @@ whose adjoint, used on the observable side, is
 $\Lambda_l^{-1}$ is not CP --- it is a quasi-probability map --- which is
 exactly why it can be applied classically but not on hardware.
 
-Three routes to the same scalar are implemented, and they cross-check each
-other:
+Three routes to the same scalar are implemented and cross-check each other:
 
 \begin{center}
 \begin{tikzpicture}[node distance=6mm, font=\small]
-\node[draw, fill=cVu, rounded corners=2pt, minimum height=8mm, text width=3.6cm, align=center] (st) {\textbf{state-side}\\ \code{mitigate\_state}};
-\node[draw, fill=cInv, rounded corners=2pt, minimum height=8mm, text width=3.6cm, align=center, right=8mm of st] (dir) {\textbf{obs-side, direct}\\ \code{apply\_M\_dagger}};
-\node[draw, fill=cObs, rounded corners=2pt, minimum height=8mm, text width=3.6cm, align=center, right=8mm of dir] (mpo) {\textbf{obs-side, MPO}\\ \code{build\_M\_dag\_mpo}};
-\node[below=9mm of dir, draw, fill=cBg, rounded corners=2pt, text width=11.2cm, align=center] (out) {$\Tr[A\,\rho_{\mathrm{mit}}] \;=\; \Tr[B\,\rho_{\mathrm{noisy}}], \quad B=\mathcal{M}^\dagger(A)$ \quad via \code{expect\_B\_rho\_tn}};
+\node[draw, fill=cVu, rounded corners=2pt, minimum height=8mm, text width=4.2cm, align=center] (st) {\textbf{state-side}\\ \code{map.mitigate\_state}};
+\node[draw, fill=cInv, rounded corners=2pt, minimum height=8mm, text width=4.2cm, align=center, right=8mm of st] (dir) {\textbf{obs-side, direct}\\ \code{map.apply\_to\_observable}};
+\node[draw, fill=cObs, rounded corners=2pt, minimum height=8mm, text width=4.2cm, align=center, right=8mm of dir] (mpo) {\textbf{obs-side, MPO}\\ \code{map.MitigationMap}};
+\node[below=9mm of dir, draw, fill=cBg, rounded corners=2pt, text width=12.2cm, align=center] (out) {$\Tr[A\,\rho_{\mathrm{mit}}] \;=\; \Tr[B\,\rho_{\mathrm{noisy}}], \quad B=\mathcal{M}^\dagger(A)$ \quad via \code{rep.expect}};
 \draw[-{Latex}] (st) -- (out); \draw[-{Latex}] (dir) -- (out); \draw[-{Latex}] (mpo) -- (out);
 \end{tikzpicture}
 \end{center}
 
 Only the observable-side routes correspond to what a hardware experiment does:
-$A$ is back-propagated classically once the noise is known, the shots come from
-the physical noisy state. The state-side route exists as an independent check.
+$A$ is back-propagated classically once the noise is known, and the shots come
+from the physical noisy state. The state-side route exists as an independent
+check. Production runs use the MPO route, because it is the construction the
+paper describes and because $\mathcal{M}^\dagger$ is then reusable across
+observables.
 
 % ============================================================================
 \section{Key choices}
 \label{sec:choices}
 
-These are the decisions that define the implementation. Several were not
-obvious and were arrived at by iteration.
+\subsection*{K1 --- The Pauli-transfer-matrix basis (\emph{reversed since
+September 2})}
 
-\subsection*{K1 --- Liouville \texorpdfstring{$\vecop{\rho}$}{vec(rho)} MPS, not a PTM}
+The pipeline previously carried $\rho$ as a Liouville $\vecop{\rho}$ MPS with
+physical leg $4$ and index $\alpha_q = 2a_q+b_q$. It now carries the
+\textbf{Pauli (PTM) basis} instead, with $\vecop{\rho}$ retained as a
+selectable alternative: \code{basis.Representation} implements both, and
+\code{PTM} is the production instance.
 
-$\rho$ is carried as a matrix-product state with physical leg $4$ and index
-$\alpha_q = 2a_q + b_q$ (row-major $\vecop{\rho}_{2a+b} = \rho_{ab}$), never as
-a Pauli-basis coefficient vector. Gates become superoperators on the phys-4
-legs. Consequences:
+The switch was forced by diagnosis, not aesthetics. Everything in
+\S\ref{sec:open} --- where $B$'s variance lives, which frame to use, whether
+$B$ is Hermitian --- is a statement about \emph{Pauli coefficients} $c_P$.
+In the Liouville basis those are not readable without a change of basis at
+every site; in the PTM basis $B$'s site tensors \emph{are} the $c_P$, and
+\code{weights.py} reads the weight spectrum straight off the MPS. Two further
+consequences:
 \begin{itemize}[leftmargin=1.4em, nosep]
-\item the 1-qubit superoperator is $\code{kron}(U, U^*)$;
-\item the 2-qubit one is \emph{not} $\code{kron}(U_2, U_2^*)$ --- that groups
-      indices as $((a_0,a_1),(b_0,b_1))$ whereas the MPS needs
-      $((a_0,b_0),(a_1,b_1))$. \code{gate\_super\_2q} builds it by explicit
-      \code{einsum}. This is a real trap and cost debugging time;
-\item $\Tr[B\rho]$ needs a per-site transpose $B\!\to\!B^T$, which on a phys-4
-      leg is the permutation $[0,2,1,3]$, followed by a
-      \emph{non-conjugating} MPS--MPS contraction (\code{expect\_B\_rho\_tn}).
+\item \textbf{PTM objects are real.} Every $\mathcal{M}$, $B$ and $\rho$ in the
+      pipeline is a real tensor. This matters more than expected --- see K12.
+\item The Liouville traps remain documented and unit-tested in
+      \code{basis.py} (the 2-qubit superoperator is \emph{not}
+      $\code{kron}(U_2,U_2^*)$; $\Tr[B\rho]$ needs the $[0,2,1,3]$ per-site
+      transpose and a non-conjugating contraction), because \code{VEC} is
+      still a supported representation and the two are cross-checked.
 \end{itemize}
-The alternative (Pauli/PTM basis) is deferred; it is the natural basis for the
-block-diagonal, sector-preserving structure discussed in the 25 June notes, so
-this is a real future feature request, not a cosmetic one (\code{todo.md}~\#7).
 
 \subsection*{K2 --- SPL generators as exact bond-2 MPOs, inverted analytically}
 
 Each generator $\Lambda_k = \exp[\lambda_k(\sigma_k \cdot \sigma_k - \cdot)]$
-is written in Liouville space as
+is, in Liouville space,
 \[
   \Lambda_k = w_k\,\mathbb{I} + (1-w_k)\,(\sigma_k^* \otimes \sigma_k),
   \qquad w_k = \tfrac{1}{2}\left(1 + e^{-2\lambda_k}\right),
 \]
-which is \textbf{bond 2 across its support and bond 1 elsewhere, exactly}. The
-inverse is obtained by the substitution $\lambda \to -\lambda$, i.e.
-$w_k^{-1} \mapsto \tfrac{1}{2}(1 + e^{+2\lambda_k})$ --- the same MPO
-structure, still bond 2. Since $1 - w^{\mathrm{inv}} < 0$ the rank-2 split
-takes the square root of a negative real; \code{complex128} handles it.
+\textbf{bond 2 across its support and bond 1 elsewhere, exactly}. The inverse
+is the substitution $\lambda \to -\lambda$, i.e.\
+$w_k \mapsto \tfrac{1}{2}(1 + e^{+2\lambda_k})$ --- same structure, still bond
+2. In the PTM basis the generator is simply diagonal, with entries
+$e^{-2\lambda_k}$ on the Paulis that anticommute with $\sigma_k$.
 
-\textbf{This settles \code{todo.md}~\#13.} The order of operations is:
-\emph{invert first, exactly, at the level of the individual generator; compose
-and compress afterwards.} There is never a numerical inverse of a composed or
-already-truncated object, so the inversion is never ill-conditioned by
-truncation. The only approximation anywhere in $\mathcal{M}$ is the SVD
-compression of products. As a by-product the full SPL inverse assembles into an
-MPO of \textbf{bond 4} in $0.1$~s --- exactly matching the paper's stated
-``MPO of bond dimension 4''.
+The order of operations is the point: \emph{invert first, exactly, at the level
+of the individual generator; compose and compress afterwards.} No numerical
+inverse of a composed or already-truncated object is ever taken, so the
+inversion can never be ill-conditioned by truncation. The only approximation
+anywhere in $\mathcal{M}$ is SVD compression of products. The full SPL inverse
+assembles into an MPO of \textbf{bond 4}, matching the paper's stated ``MPO of
+bond dimension 4''.
 
 \subsection*{K3 --- The layer is the noise-bearing sub-layer}
 
-A TFIM Trotter step is \emph{not} one layer. The Fig.~3(a) caption puts an
-independent SPL channel after every \emph{unique} \code{cnot} layer, so one
-Trotter step is four noise-bearing sub-layers:
+A TFIM Trotter step is \emph{not} one layer. Fig.~3(a) puts an independent SPL
+channel after every \emph{unique} \code{cnot} layer, so one Trotter step is
+four noise-bearing sub-layers:
 \begin{center}\small
 \begin{tabular}{llll}
 \toprule
@@ -204,122 +217,202 @@ sub-layer & unitary & noise & \\
 \end{tabular}
 \end{center}
 using $e^{-i\phi Z_cZ_t/2} = \mathrm{CNOT}\cdot R_Z(\phi)_t\cdot\mathrm{CNOT}$.
-This granularity is precisely what recursion~\eqref{eq:rec} consumes, which is
-why per-layer noise (each layer carries its own \code{gens} list) had to be
-implemented before the paper's circuit could be run at all. \emph{Choice made
-under uncertainty:} the $R_X$ layer is placed first within the step; the
-caption does not fix the ordering. This was suspected as the cause of the
-Fig.~3c anomaly and has since been \emph{exonerated} --- the dynamics match.
+This granularity is precisely what recursion~\eqref{eq:rec} consumes.
+\emph{Choice made under uncertainty:} the $R_X$ layer is placed first within
+the step; the caption does not fix the ordering. This was once suspected as the
+cause of the Fig.~3c anomaly and is \emph{exonerated} --- the dynamics match to
+$10^{-6}$.
 
-\subsection*{K4 --- Two independent routes to \texorpdfstring{$B=\mathcal{M}^\dagger(A)$}{B}}
+\subsection*{K4 --- Three routes, kept deliberately}
 
-\code{VEC\_B\_METHOD} selects between \code{"direct"} (push
-$\mathcal{M}^\dagger$'s factors through $\vecop{A}$ one at a time; cheaper,
-observable-specific, bond governed by the light cone of that observable) and
-\code{"mpo"} (build $\mathcal{M}^\dagger$ standalone by~\eqref{eq:recdag}, then
-apply; heavier, but observable-agnostic and reusable across many observables).
-Keeping both is deliberate: they truncate differently at equal $\chi$, and
-their agreement is the sharpest available check on the compression. Production
-runs use \code{"mpo"} because it is the construction the paper describes.
+\code{map.py} exposes the state-side route, the direct observable-side route
+(push $\mathcal{M}^\dagger$'s factors through $A$ one at a time; cheaper,
+observable-specific, bond governed by that observable's light cone) and the MPO
+route (build $\mathcal{M}^\dagger$ standalone, then apply; heavier, but
+observable-agnostic). They truncate differently at equal $\chi$, and their
+agreement is the sharpest available check on the compression.
 
 \subsection*{K5 --- Every reference quantity is a contraction}
 
-There is no dense fallback left. $\Tr[\rho]$ is a contraction against a bond-1
-$\vecop{\mathbb{I}}$ MPS (\code{vec\_identity\_mps}); exact and noisy
-$\langle A\rangle$ are contractions against $\vecop{A}$. The earlier route ---
-reduce $\rho$ to a dense $2^k\!\times\!2^k$ matrix on the observable's support
---- is fine for $|\mathrm{supp}|=2$ but needs $4^{10}$ entries for
-$Z^{\otimes 10}$, so it had to go.
+No dense fallback on the critical path. $\Tr[\rho]$ contracts against a bond-1
+identity functional; exact and noisy $\langle A\rangle$ contract against $A$.
+The dense $2^n$ state vector survives only in \code{reference.py}, as a test
+oracle at small $n$.
 
 \subsection*{K6 --- Sampling split from evaluation; one shot set, many arms}
 
-\code{sample\_outcomes\_tn} draws IC-POVM outcomes by \emph{exact} sequential
-conditional sampling off the $\vecop{\rho}$ MPS (left-to-right, the conditional
-at site $q$ being a 4-way evaluation of left history $\times$ site tensor
-$\times$ right environment marginalised with $\vecop{\mathbb{I}}$); cost
-$O(nSD^2)$. \code{eval\_xi} then evaluates $\xi(s) = \Tr[O\,D_{k(s)}]$ as a
-chain product on an \emph{existing} outcome set.
-
-Keeping these separate is the single best structural decision in the script:
-the raw arm ($\vecop{A}$) and the mitigated arm ($\vecop{B}$) are post-processed
-from \textbf{one shared shot set}, which is both what a hardware run does and
-what makes their ratio a genuine paired comparison. Verified per-shot to
-$4.4\times10^{-16}$ against the old dense estimator on identical shots. Both
-kernels batch over shots against \code{MEM\_BUDGET\_BYTES}: at bond 400 a
-per-site gather is ${\sim}2.6$~GB per $10^4$ shots, so an unbatched $10^6$-shot
-run would need hundreds of GB.
+\code{estimator.sample\_outcomes} draws IC-POVM outcomes by \emph{exact}
+sequential conditional sampling off the state MPS, at cost $O(nSD^2)$;
+\code{estimator.eval\_xi} evaluates $\xi(s) = \Tr[O\,D_{k(s)}]$ as a chain
+product on an \emph{existing} outcome set. The raw arm and the mitigated arm
+are post-processed from \textbf{one shared shot set} --- what a hardware run
+does, and what makes their ratio a genuine paired comparison. Both kernels
+batch over shots against a \code{MemoryBudget} policy object: at bond 400 a
+per-site gather is ${\sim}2.6$~GB per $10^4$ shots.
 
 \subsection*{K7 --- Tunable IC-POVM frame}
 
-\code{POVM\_KIND} selects the symmetric tetrahedral SIC frame or the paper's
+\code{povm.Frame} offers the symmetric tetrahedral SIC frame and the paper's
 randomised Pauli frame with tunable basis probabilities:
 \[
   \Pi_{a,\pm} = p_a\,|a,\pm\rangle\langle a,\pm|,
   \qquad
   D_{a,\pm} = \tfrac{1}{2}\left(\mathbb{I} \pm \sigma_a/p_a\right).
 \]
-It is IC for any $p_a > 0$, so TEM stays \emph{unbiased} regardless; only the
-variance moves. The per-qubit second moment for a $\sigma_a$ factor is
-$1/p_a$ instead of SIC's flat $3$, so $Z^{\otimes 10}$ costs
-$1/p_z^{10} = 1.02$ rather than $3^{10} = 59049$. That is what makes the
-weight-10 observable affordable at all. \textbf{The price is symmetric}: a
-$\sigma_x$ factor then costs $1/p_x = 1000$, and the frame must be matched to
-where $B = \mathcal{M}^\dagger(A)$ has weight, which for $L>1$ is not where $A$
-has it. This is the deepest open issue (\S\ref{sec:open}).
+It is IC for any $p_a>0$, so TEM stays \emph{unbiased} regardless; only the
+variance moves. A $\sigma_a$ factor contributes second moment $1/p_a$ instead
+of SIC's flat $3$, so $Z^{\otimes 10}$ costs $1/p_z^{10} = 1.02$ rather than
+$3^{10} = 59049$. That is what makes a weight-10 observable affordable at all.
+\textbf{The price is symmetric}: a $\sigma_x$ factor then costs
+$1/p_x = 1000$. The frame must be matched to where
+$B = \mathcal{M}^\dagger(A)$ has weight --- which for $L>1$ is emphatically not
+where $A$ has it. This is the deepest issue in the project
+(\S\ref{sec:open}).
 
-\subsection*{K8 --- Analytic error bars, not empirical scatter}
+\subsection*{K8 --- Two error protocols, always both}
 
-The paper's Fig.~3b caption states the error bars are computed from Eq.~(B.3),
-i.e.\ analytically. We do the same: the mean is one exact TN contraction
-$\Tr[B\rho_{\mathrm{noisy}}]$ and the bar is $\sqrt{\mathrm{Var}[\xi]/S}$ with
-$\mathrm{Var}[\xi]$ estimated from $N_{\mathrm{var}} = 10^5$ shots and scaled
-to the paper's $S = 300\times10^4$. This is also the only tractable choice:
-$\code{eval\_xi}$ is $O(Sn D^2)$, so evaluating $3\times10^6$ shots at bond 400
-would cost ${\sim}5.3$~h per step per arm to produce a number already known
-exactly.
+The single most important change since September~2. Every sweep point records
+the measurement error \emph{twice}:
 
-\subsection*{K9 --- Appendix-O noise is an independent draw}
+\begin{description}[leftmargin=1.6em, style=nextline, nosep]
+\item[\code{exact}] Eq.~(B.1), $\delta O = \sqrt{\mathrm{Var}[\xi]/S}$, with
+      the variance \emph{contracted rather than sampled}. The shadow norm
+      $\mathbb{E}[\xi^2] = \sum_k \Tr[\rho\Pi_k]\,(\Tr[BD_k])^2$ factorises
+      over sites through a per-site tensor
+      $T[a,b,c] = \sum_k \Pi_k^*[a]D_k[b]D_k[c]$, giving a three-layer network
+      (one copy of $\rho$, two of $B$). Polynomial, no sampling.
+\item[\code{b3}] The paper's own Eq.~(B.3): $Q=300$ fixed measurement-basis
+      configurations $\times$ $M=10^4$ shots, scored by double averaging,
+      \[
+        \delta O = \sqrt{\tfrac{1}{(QM)^2}\textstyle\sum_{q,m}
+        [\xi(q,m)-\bar\xi(q)]^2 \;+\; \tfrac{1}{Q^2}\textstyle\sum_q
+        [\bar\xi(q)-\bar O]^2}.
+      \]
+      \code{b3.py} contracts each drawn configuration's conditional moments
+      exactly and memoises them (${\sim}98\%$ of draws are all-$z$, so
+      ${\sim}20$ contractions cover 300 draws); only the \emph{draw} is
+      sampled, which is the part that matters. A genuinely shot-sampled
+      variant, \code{b3.grouped\_measurement}, is also implemented and selected
+      by \code{SweepConfig.b3\_mode="sampled"}.
+\end{description}
 
-Rates $\sim \mathcal{N}(0.001, 0.0009)$ for the $3n$ weight-1 generators and
-$\mathcal{N}(0.0004, 0.0006)$ for all \emph{nine} $P\!\otimes\!Q$ on each chain
-edge, negatives reset to zero. That is $3n + 9(n-1) = \mathbf{111}$ generators
-at $n=10$, matching the paper's ``111 decoherence rates'', and 1191 at $n=100$,
-also as quoted. $\gamma_{\mathrm{PEC}} = \exp(2\sum_k\lambda_k)$ reproduces the
-paper's $9.1\times10^{-4}$ per-qubit effective noise at $n=100$ (we get
-$8.6\times10^{-4}$). \textbf{The paper's rate tables are unpublished}
-(``available upon request''), so ours is a statistically equivalent, not
-identical, draw: $\gamma_{\mathrm{PEC}} = 1.139/1.149$ against their
-$1.183/1.162$.
+Recording both is not redundancy. \textbf{Their disagreement is the project's
+main result} (\S\ref{sec:open}).
 
-\subsection*{K10 --- \texorpdfstring{$\chi$}{chi} is the only cost knob, and it is guarded}
+\subsection*{K9 --- Appendix-O noise, and the published rate tables}
 
-The ideal $\vecop{\rho}$ bond grows ${\times}4$ per Trotter step (4, 16, 64,
-256 for steps 1--4), so $\chi=16$ silently destroys anything past step~2. The
-script therefore prints $\Tr[\rho]$ at every step and warns when it drifts from
-1 by more than $10^{-3}$, plus a warning when the top-10 shots carry more than
-half of $\sum\xi^2$. Diagnostics are cheap and they are what separates
-``physics'' from ``truncation artefact''.
+Rates $\sim\mathcal{N}(0.001,0.0009)$ for the $3n$ weight-1 generators and
+$\mathcal{N}(0.0004,0.0006)$ for all \emph{nine} $P\!\otimes\!Q$ on each chain
+edge, negatives reset to zero: $3n+9(n-1) = \mathbf{111}$ generators at $n=10$,
+matching the paper's ``111 decoherence rates'', and 1191 at $n=100$.
+The paper's own Tables~I and~II are now transcribed verbatim into
+\code{paper.py} and parsed by \code{channels.parse\_rate\_table}, so Fig.~3
+runs on the \emph{published} rates, not a statistically equivalent draw. They
+reproduce the quoted $\gamma_{\mathrm{PEC}} = 1.183 / 1.162$ to three decimals.
+\code{channels.appendix\_o\_generators} still draws fresh rates for
+$n \neq 10$ and for robustness studies.
+
+\subsection*{K10 --- $\chi$ is the only cost knob, and it is guarded}
+
+The ideal bond grows ${\times}4$ per Trotter step, so $\chi=16$ silently
+destroys anything past step~2. \code{diagnostics.py} returns structured
+\code{Checks} attached to each record --- $\Tr[\rho]$ drift, bond-vs-cap
+saturation, frame-condition consistency, resolvability of the reported value
+against its own error bar --- so a sweep can programmatically flag ``this point
+is truncation, not physics''.
+
+\subsection*{K11 --- Compression is data, not control flow}
+
+\code{compress.py} makes the compression policy an explicit object with four
+independent axes --- \emph{when} (fused into the product, or post-hoc),
+\emph{max\_bond}, \emph{cutoff}, \emph{method} (\code{svd}/\code{rsvd}) --- set
+per object class. The paper's Appendix~P is one named plan:
+\begin{center}\small
+\begin{tabular}{llll}
+\toprule
+object & max bond & method & fused \\
+\midrule
+layer MPO, noise MPO & 4 (exact, lossless) & rsvd & yes \\
+\textbf{map MPO} & \textbf{400} & \textbf{rsvd} & \textbf{yes} \\
+state, observable, gate split & 400 & svd & no \\
+\bottomrule
+\end{tabular}
+\end{center}
+with cutoff $0$ throughout. Only the map MPO is genuinely lossy; the layer and
+noise MPOs are capped at their provable exact bond. Making this a value rather
+than scattered keyword arguments is what allows ``was this truncation?'' to be
+answered by reading one line of the run log.
+
+\subsection*{K12 --- Real dtype, because randomised SVD is not basis-blind}
+
+PTM objects are mathematically real (K1), but the pipeline ran
+\code{complex128} for a while, on the grounds that this was harmless. It is
+not. \textbf{Quimb's randomised SVD draws its trial subspace with the dtype of
+its input}: given a complex array it projects onto a \emph{complex} subspace
+$QQ^\dagger A$, which acquires an imaginary component even when $A$ is exactly
+real. Measured on real MPO data ($\chi=6$ from bond 16):
+\begin{center}\small
+\begin{tabular}{lccc}
+\toprule
+& exact SVD & rSVD, \code{complex128} & rSVD, \code{float64} \\
+\midrule
+relative $|\mathrm{Im}|$ & $0$ & \bad{$6.0\times10^{-1}$} & \ok{$0$} \\
+\bottomrule
+\end{tabular}
+\end{center}
+This is what aborted the first 20-step cluster run: the Hermiticity guard
+tripped at a relative defect of $2.8\times10^{-5}$ after $9$h$37$m. It is an
+artefact of the dtype, not a physics error --- on a physically decaying
+spectrum the rSVD truncation error itself is indistinguishable from exact SVD
+($6.5386\times10^{-3}$ vs.\ $6.5282\times10^{-3}$ at $\chi=4$).
+
+Two further benefits, both measured (MPO--MPO product plus compression, $n=6$,
+bond $64\to\chi\,48$): \textbf{$4.2\times$ faster} ($124.7$~s vs.\ $520.0$~s)
+and half the memory. \code{basis.production\_ptm\_dtype} therefore selects
+\code{float64} on OpenBLAS. \textbf{Caveat:} NumPy linked against Apple
+Accelerate has a documented float64 divergence at $n=10$, $\chi=400$, so on
+that backend the representation stays \code{complex128} and the full runner
+refuses to start. Full runs require an OpenBLAS environment; the cluster
+already qualifies.
 
 % ============================================================================
 \section{Validation ledger}
 
 \begin{center}
-\begin{tabular}{p{6.6cm} p{4.2cm} r}
+\small
+\begin{tabular}{p{6.5cm} p{4.9cm} r}
 \toprule
 \textbf{Check} & \textbf{Against} & \textbf{Agreement} \\
 \midrule
-Ideal state, $n=4$, 2 Trotter steps & dense density matrix & $1.7\times10^{-16}$ \\
-State-side TEM, $n=4$, 2 steps & dense density matrix & $1.3\times10^{-9}$ \\
+Ideal state, $n=4$, 2 Trotter steps & dense state vector & $<10^{-10}$ \\
+TEM recovers the ideal value, $n=4$, $\chi=256$ & map untruncated there & $<10^{-9}$ \\
 $\langle Z^{\otimes 10}\rangle$, 1 step & analytic $\cos(2h\delta t)^{10}$ & exact \\
-Per-shot $\xi$, identical shot set & old dense estimator & $4.4\times10^{-16}$ \\
 Obs-side (direct) vs.\ obs-side (MPO) & each other & truncation-limited \\
 Obs-side vs.\ state-side & each other & truncation-limited \\
 Noisy $\langle A\rangle$ at $L=1$ & analytic SPL PTM eigenvalue & exact \\
-SPL inverse-noise MPO & paper's stated bond & bond 4, $0.1$~s \\
-Generator count $3n+9(n-1)$ & paper's 111 / 1191 & exact \\
+PTM representation vs.\ Liouville & each other & $<10^{-9}$ \\
+Exact $\mathbb{E}[\xi^2]$ contraction & \textbf{all $K^n$ outcomes, summed} & $1.9\times10^{-13}$ \\
+Noisy forward evolution & \textbf{propagated $2^n\!\times\!2^n$ $\rho$} & $8.9\times10^{-15}$ \\
+$\mathcal{M}^\dagger$, all three routes & \textbf{dense $4^n$ Pauli-basis map} & $3.9\times10^{-13}$ \\
+Per-shot $\xi$ & \textbf{dense $\Tr[BD_k]$, shot for shot} & $2.2\times10^{-11}$ \\
+Sampler's law & \textbf{exact $\Tr[\rho\Pi_k]$}, $2\times10^5$ shots & multinomial floor \\
+SPL inverse-noise MPO & paper's stated bond & bond 4 \\
+Published Tables I/II $\to\gamma_{\mathrm{PEC}}$ & paper's $1.183/1.162$ & 3 decimals \\
 \bottomrule
 \end{tabular}
 \end{center}
+
+\paragraph{Test suite.} \code{python3 tem/tests/run\_all.py} --- no
+\code{pytest} required. \textbf{9/9 modules pass}, and they pass with every
+root script blocked at import time, which is how the independence claim below
+is checked rather than asserted.
+
+The rows in bold are new, and they are the ones that matter: they come from
+\code{tem/tests/dense.py}, a from-scratch dense implementation that imports
+nothing from \code{tem}. Everything else in the suite compares a tensor network
+with a tensor network, which cannot catch a shared misconception --- if a
+convention is wrong in \code{basis.py} it is equally wrong in whatever it is
+compared against. See O4.
 
 % ============================================================================
 \section{Fig.~3 reproduction}
@@ -327,24 +420,23 @@ Generator count $3n+9(n-1)$ & paper's 111 / 1191 & exact \\
 
 Production run: $n=10$, $O = Z^{\otimes 10}$, TFIM Trotter with $h=1$,
 $J=0.5236$, $\delta t = 0.5$, 5 steps ($=20$ noise-bearing sub-layers),
-$\chi = 400$, biased Pauli frame $(0.001, 0.001, 0.998)$, analytic bars at
-$S = 3\times10^6$. Wall time 33~min (2, 14, 227, 616, 1121~s per step),
-dominated by \code{build\_M\_dag\_mpo}. Artefacts:
-\code{TEM\_fig3\_obs2\_N10\_T5\_chi400\_mpo.\{pdf,npz\}} --- the \code{.npz}
-caches the sweep so the figure can be restyled for free.
+$\chi = 400$, PTM basis, published Appendix-O rates, fixed paper frame
+$(0.001,0.001,0.998)$, $S = Q\times M = 300\times10^4 = 3\times10^6$ shots.
+Wall time 33~min, dominated by the map MPO construction.
+
+\subsection*{The dynamics}
 
 \begin{center}\small
-\begin{tabular}{r rrr r rr rr}
+\begin{tabular}{r rrr r rr}
 \toprule
-step & exact & unmitigated & TEM & $|$TEM$-$exact$|$
-     & $\gamma$ obs. & $\gamma$ pred. & bond $B$ & bond $\mathcal{M}$ \\
+step & exact & unmitigated & TEM & $|$TEM$-$exact$|$ & bond $B$ & bond $\mathcal{M}$ \\
 \midrule
-0 & $1.000000$ & $1.000000$ & $1.000000$ & --- & --- & --- & 1 & --- \\
-1 & $0.002120$ & $0.001575$ & $0.002120$ & $<10^{-6}$ & $1.35$ & $1.31$ & 1 & 25 \\
-2 & $-0.000072$ & $-0.000045$ & $-0.000072$ & $<10^{-6}$ & $3.87$ & $1.71$ & 77 & 137 \\
-3 & $\mathbf{0.836337}$ & $0.347419$ & $\mathbf{0.836339}$ & $2\times10^{-6}$ & \bad{$33.33$} & $2.24$ & 266 & 400 \\
-4 & $0.012307$ & $0.003891$ & $0.012312$ & $5\times10^{-6}$ & $3.35$ & $2.93$ & 400 & 400 \\
-5 & $0.001315$ & $0.000413$ & $0.001339$ & $2.4\times10^{-5}$ & $5.90$ & $3.84$ & 400 & 400 \\
+0 & $1.000000$ & $1.000000$ & $1.000000$ & --- & 1 & --- \\
+1 & $0.0021202$ & $0.0015745$ & $0.0021202$ & $3\times10^{-8}$ & 1 & 25 \\
+2 & $-0.0000718$ & $-0.0000445$ & $-0.0000718$ & $3\times10^{-8}$ & 77 & 137 \\
+3 & $\mathbf{0.836337}$ & $0.347419$ & $\mathbf{0.836339}$ & $2\times10^{-6}$ & 266 & 400 \\
+4 & $0.012307$ & $0.003891$ & $0.012312$ & $5\times10^{-6}$ & 400 & 400 \\
+5 & $0.001315$ & $0.000413$ & $0.001339$ & $2.4\times10^{-5}$ & 400 & 400 \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -355,362 +447,340 @@ at every step while the unmitigated estimate is low by $2.4$--$3.2\times$ at
 the revival. $\Tr[\rho]$ stays within $10^{-5}$ of 1 throughout, so none of
 this is truncation.
 
+\subsection*{The overhead: two answers}
+
+$\gamma$ is the ratio of the mitigated to the unmitigated estimator standard
+deviation. The paper predicts $\gamma = \gamma_{\mathrm{PEC}}^{\,t/2} =
+1.3087^{\,t}$.
+
+\begin{center}\small
+\begin{tabular}{r rrr r}
+\toprule
+step & $\gamma$ predicted & $\gamma$ via Eq.~(B.3) & $\gamma$ exact & ratio \\
+\midrule
+1 & $1.31$ & $1.35$ & $1.35$ & $1$ \\
+2 & $1.71$ & $1.87$ & \bad{$1.3\times10^{5}$} & $6.7\times10^{4}$ \\
+3 & $2.24$ & $2.41$ & \bad{$5.6\times10^{7}$} & $2.3\times10^{7}$ \\
+4 & $2.93$ & $3.39$ & \bad{$6.5\times10^{8}$} & $1.9\times10^{8}$ \\
+5 & $3.84$ & $4.62$ & \bad{$1.6\times10^{10}$} & $3.5\times10^{9}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\ok{\textbf{Computed the paper's way, Fig.~3c reproduces}} --- the Eq.~(B.3)
+column tracks $1.3087^{\,t}$ within $20\%$, and the step-3 spike reported in
+the previous version of this note is gone (it was an artefact of \emph{sampled}
+variance under a heavy-tailed estimator; contracting the variance removed it).
+\bad{\textbf{Computed exactly, the overhead is larger by up to $3.5\times10^9$.}}
+The two agree exactly at step 1 and diverge immediately after.
+
 % ============================================================================
 \section{Open issues}
 \label{sec:open}
 
-\subsection*{O1 --- The measurement overhead at step 3 \textnormal{(blocking)}}
+\subsection*{O1 --- Eq.~(B.3) cannot see the variance \textnormal{(the central
+question)}}
 
-Paper Fig.~3c has TEM tracking $\sqrt{\gamma_{\mathrm{PEC}}^{\,t}}$ smoothly.
-With $\gamma_{\mathrm{PEC}}$ per Trotter step $=(g_{\rm even}g_{\rm odd})^2 =
-1.7127$, the prediction is $1.3087^{\,t}$. Ours tracks it loosely except at
-step~3, where it is \bad{$15\times$ high} --- precisely at the revival peak,
-the one step where the signal is $O(1)$.
-
-This is \emph{not} a truncation artefact: $\vecop{B}$ had bond 266, below the
-400 cap. But the $\mathcal{M}^\dagger$ MPO \emph{was} at the cap.
-
-\textbf{Cheap decisive diagnostic, not yet run:} repeat step 3 with
-\code{POVM\_KIND="sic"}. If the spike survives, it is about $\|B\|$ and points
-at the MPO truncation; if it vanishes, it is $B$'s $X/Y$ weight interacting
-with the $Z$-biased frame, which points at K7 --- tuning $(p_x,p_y,p_z)$
-against $B$ rather than $A$.
-
-\subsection*{O2 --- The variance estimator is heavy-tailed}
-
-Under a strongly biased frame $\xi$ is violently heavy-tailed: a shot in which
-any qubit lands in the rare $x/y$ basis carries dual weight $1/p_x = 1000$ per
-such factor. Measured at step 3: \textbf{a single shot out of 200{,}000 carried
-79\% of $\sum\xi^2$}, and the top 10 carried 97\%. Consequently
-$\mathrm{std}(\xi_B)$ across six independent draws spanned $2.34$--$37.36$ at
-$S=10^4$ (factor 16) and $15.0$--$27.4$ at $S=10^5$ (factor 1.8). \emph{The
-error bars produced from sampled variance at $10^4$ shots are noise.} Note this
-partially confounds O1.
-
-\textbf{The fix is to stop sampling the variance and contract it exactly.} The
-shadow norm
-\[
-  \mathbb{E}[\xi^2] \;=\; \sum_k \Tr[\rho\,\Pi_k]\,(\Tr[B D_k])^2
-\]
-factorises over sites through a per-site tensor
-$T[a,b,c] = \sum_k \Pi_k^*[a]\, D_k[b]\, D_k[c]$, giving a three-layer TN
-(one copy of $\vecop{\rho}$, two of $\vecop{B}$). Polynomial, no sampling.
-\textbf{This is the highest-value single piece of unimplemented work}: it fixes
-the error bars, and the same object makes $(p_x,p_y,p_z)$ \emph{optimisable}
-per (circuit, observable, depth) instead of guessed, which is the plausible
-resolution of O1.
-
-\subsection*{O3 --- Smaller open items}
-
-\begin{itemize}[leftmargin=1.4em, nosep]
-\item Bond-dimension convergence study: $\chi$ vs.\ depth vs.\ route
-      (direct/MPO). \code{todo.md}~\#4.
-\item Randomised SVD (\code{rsvd}) compression, as the paper uses.
-      \code{todo.md}~\#12.
-\item \code{cotengra} for contraction-order optimisation. \code{todo.md}~\#10.
-\item Light cone: should enter only the \emph{exact reference} arm, never the
-      mitigation map. Currently not exploited anywhere. \code{todo.md}~\#9.
-\item Drop the \code{qibo} dependency --- it is only used to print the circuit.
-      \code{todo.md}~\#3.
-\item \code{reports-slides/} predates all August--September 2026 work; its
-      ``what is missing'' lists are stale (they name the TN inner product and
-      the depth${>}1$ shadow estimator as open; both are done). Deferred
-      deliberately --- this document is the interim replacement.
-\end{itemize}
-
-% ============================================================================
-\section{\texorpdfstring{\code{tem\_library\_2}}{tem library 2} vs.\ the script}
-\label{sec:compare}
-
-\subsection{Does it contain the same logic?}
-
-\textbf{At the top level, yes; below that, almost nothing is shared.}
-
-\paragraph{What genuinely is the same.}
-\begin{enumerate}[leftmargin=1.6em, nosep]
-\item \textbf{The recursion.} \code{TEM.build()} computes
-      \code{M = R\_U @ M @ R\_U\_inv @ R\_N\_inv} per layer from
-      $\mathcal{M}_0 = \mathrm{Id}$. That is exactly~\eqref{eq:rec}; note the
-      two initialisations agree, since the $l=1$ iteration gives
-      $\mathcal{V}_1 \mathrm{Id}\, \mathcal{V}_1^{-1}\Lambda_1^{-1} =
-      \Lambda_1^{-1}$, the script's $\mathcal{M}_1$. The library composes
-      \emph{the map}, not an evolving state --- which is the correct reading of
-      the paper, and it is what your \code{todo.md} note already observed.
-\item \textbf{Observable-side application.} \code{TEM.apply()} returns
-      $\mathcal{M}^\dagger(O)$ as \code{M.T @ O\_vec}. Same object as the
-      script's $B$.
-\item \textbf{Per-layer noise.} \code{NoiseModel.get\_layer(l)} has always
-      supported a distinct channel per layer. \emph{The old package had the
-      right interface here before the script did} --- the script only gained it
-      in commit \code{9d27557}.
-\item \textbf{One shot set, two arms.} \code{TEM.run()} samples \code{outcomes}
-      once and calls \code{estimate\_expectation\_local} twice, for
-      \code{O\_vec\_raw} and \code{O\_vec\_mit}. Same paired-comparison design
-      as K6.
-\item \textbf{Overhead definition.} $\gamma = \mathrm{std}_{\rm mit} /
-      \mathrm{std}_{\rm raw}$, identical to the script's empirical diagnostic.
-\end{enumerate}
-
-\paragraph{What is different --- and why it matters.}
+\paragraph{The mechanism.} Under the frame $(p_x,p_y,p_z) =
+(0.001,0.001,0.998)$ a Pauli string $P$ contributes to $\mathbb{E}[\xi^2]$ in
+proportion to $|c_P|^2 \prod_{q \in \mathrm{supp}(P)} 1/p_{P_q}$, so each $x$
+or $y$ letter multiplies the variance by $1000$. Reading $B$'s Pauli
+coefficients directly off the PTM MPS (\code{weights.weight\_spectrum}) at
+step~5:
 
 \begin{center}\small
-\begin{longtable}{p{2.5cm} p{5.3cm} p{5.3cm}}
+\begin{tabular}{l rrr rrr}
 \toprule
-& \textbf{\code{tem\_library\_2}} & \textbf{\code{test\_tem\_mpo\_SPL\_TN.py}} \\
+$x/y$ weight $w$ & 0 & 1 & 2 & 8 & 9 & 10 \\
 \midrule
-\endhead
-representation
-& dense $4^n\!\times\!4^n$ PTM in the Pauli basis
-& phys-4 $\vecop{\rho}$ MPS / MPO, row-major Liouville, \code{quimb} \\[2pt]
-noise inversion
-& \code{np.linalg.solve} on the composed dense $4^n$ PTM --- numerical, degrades as noise grows
-& analytic $\lambda\!\to\!-\lambda$ per generator, exact, bond 2 \\[2pt]
-compression
-& one SVD across a single middle cut, then re-materialised dense (see below)
-& sequential per-bond SVD in \code{quimb}, after every MPO application \\[2pt]
-``SPL'' noise
-& \code{sparse\_pauli\_lindblad()} builds only \emph{single-qubit} Dirichlet-random Pauli channels --- no two-qubit generators, no $\lambda$, no crosstalk. Not SPL.
-& 111 generators at $n=10$ ($3n$ weight-1 $+\ 9(n{-}1)$ weight-2), Appendix-O rates \\[2pt]
-noisy state
-& \code{simulate\_noisy\_state} builds dense $2^n\!\times\!2^n$ $\rho$
-& forward MPS evolution, nothing $2^n$ \\[2pt]
-POVM sampling
-& exact joint enumeration while $m^n \le 10^5$ ($n\le6$ for the Pauli frame); \bad{beyond that it silently falls back to product marginals}, documented as ``approximate for entangled states''
-& exact sequential conditional sampling off the MPS at any $n$ \\[2pt]
-estimator
-& \code{O\_vec.reshape([4]*n)} --- a dense $4^n$ Pauli tensor
-& chain product over $\vecop{B}$ site tensors, $O(nSD^2)$, shot-batched \\[2pt]
-POVM frame
-& SIC and Pauli classes, but \bad{the Pauli frame is hard-coded uniform} ($p_a=1/3$) --- no bias parameter
-& $(p_x,p_y,p_z)$ tunable; this is what makes $Z^{\otimes10}$ affordable \\[2pt]
-circuit model
-& \code{Layer} \bad{rejects} two gates touching the same qubit
-& a layer is an ordered op list ($R_X$ layer \emph{plus} a \code{cnot} layer) --- the paper's circuit would not construct under the old rule \\[2pt]
-error bars
-& empirical shot std only
-& analytic Eq.~(B.3), scaled to arbitrary $S$ \\
+amplitude $\sum_{|P|_{xy}=w}|c_P|^2$
+ & $18.8$ & $2.6\times10^{-3}$ & $3.1\times10^{-3}$
+ & $1.4\times10^{-6}$ & $7.8\times10^{-9}$ & $2.6\times10^{-10}$ \\
+contribution to $\mathbb{E}[\xi^2]$
+ & $19.2$ & $2.6$ & $3.2\times10^{3}$
+ & \bad{$1.4\times10^{18}$} & \bad{$7.8\times10^{18}$} & \bad{$2.6\times10^{20}$} \\
 \bottomrule
-\end{longtable}
+\end{tabular}
 \end{center}
 
-\subsection{The compression bug}
+$B$'s amplitude is overwhelmingly at $x/y$ weight $0$; its \emph{variance} is
+overwhelmingly at $x/y$ weight $8$--$10$, carried by coefficients of size
+$10^{-10}$ amplified by $(1/p_x)^{10} = 10^{30}$.
 
-Your \code{todo.md} flags \code{\_compress\_ptm} as ``compressed PTM, faster but
-not scalable (CHECK THIS THIRD POINT)''. Checked --- \textbf{and it is worse
-than non-scalable: it does not truncate a bond dimension at all.}
+\paragraph{Why Eq.~(B.3) misses it.} A configuration carries $k$ $x/y$ letters
+with probability $\binom{10}{k}(0.002)^k(0.998)^{10-k}$. In $Q=300$ draws one
+expects ${\sim}5.9$ configurations with a single $x/y$ letter and has a
+${\sim}5\%$ chance of \emph{ever} seeing two. Measured over the sweep, the
+maximum $x/y$ weight reachable by the drawn configurations is
+$k_{\mathrm{vis}} = \mathbf{1}$ at every step. A string of $x/y$ weight $w$
+contributes to $\mathbb{E}[\xi^2]$ only through configurations carrying $x/y$
+across its whole support, so \textbf{Eq.~(B.3) is structurally incapable of
+reaching the strings that carry the variance}. It reports the first two columns
+of the table above and nothing else.
 
-The method reshapes the PTM as \code{ptm.reshape(d\_l**2, d\_r**2)} with
-$d_l = 4^{n/2}$ and takes one SVD. But a PTM's MPO bipartition requires first
-transposing to interleave the $(\alpha_q, \beta_q)$ index pair \emph{per site};
-a flat row-major reshape mixes row and column indices instead. Two
-consequences, both verified numerically:
+\paragraph{What this does and does not establish.} It establishes that the
+Fig.~3c curve is reproducible and that the quantity it plots is not the
+estimator's actual standard deviation \emph{in our reproduction}. It does
+\emph{not} yet establish the same for the paper's own run, and three
+alternatives remain to be excluded: (i) the paper may intend Eq.~(B.3) as the
+realised error of one finite experiment --- which is genuinely what $300$
+configurations deliver --- rather than as the population standard deviation;
+(ii) a residual difference in the circuit or frame convention; (iii) truncation
+of $\mathcal{M}^\dagger$ generating spurious high-$x/y$-weight amplitude. Of
+these, \textbf{(iii) is the one we can and must close}, and it is O3.
+
+If the finding holds, the consequence is substantive: the $\sqrt{\gamma}$
+advantage of TEM over PEC is measured, in Fig.~3c, by a statistic that cannot
+observe the tail where the cost lives.
+
+\subsection*{O2 --- The frame must be tuned against $B$, not $A$}
+
+The frame is a free parameter, and the pipeline can now optimise it rather
+than guess it (\code{weights.optimal\_symmetric\_frame}). Optimising
+$p_x = p_y$ against the actual $B$ at each step:
+
+\begin{center}\small
+\begin{tabular}{r rr rr}
+\toprule
+step & $\|B\|^2 = \sum_P c_P^2$ & $\mathbb{E}[\xi^2]$, paper frame
+     & $p_x^{\mathrm{opt}}$ & $\mathbb{E}[\xi^2]$, optimal \\
+\midrule
+1 & $1.81$ & $1.85$ & $10^{-4}$ & $1.82$ \\
+2 & $3.25$ & $1.6\times10^{10}$ & $0.040$ & $8.4$ \\
+3 & $5.80$ & $2.8\times10^{15}$ & $0.057$ & $31.0$ \\
+4 & $10.51$ & $4.4\times10^{17}$ & $0.081$ & $103.5$ \\
+5 & $18.82$ & $2.7\times10^{20}$ & $0.116$ & \ok{$376.8$} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Two readings, both important. First, \textbf{the variance blow-up is a property
+of the frame, not of $B$}: $\|B\|^2$ grows by a factor $10$ over five steps
+while the paper-frame variance grows by $10^{20}$. Second, \textbf{it is
+fixable}: retuning reduces the estimator standard deviation at step 5 from
+$1.6\times10^{10}$ to $19.4$, a factor $8.4\times10^{8}$. The optimum drifts
+steadily towards uniform ($p_x^{\mathrm{opt}}$: $10^{-4} \to 0.116$) as $B$
+spreads.
+
+\textbf{The tension is that these are different experiments.} The paper's
+Fig.~3 fixes one frame for the whole run, so reproducing it and running the
+estimator well are mutually exclusive. Both are implemented
+(\code{SweepConfig.tune\_frame}); what is missing is a decision about which one
+the next set of figures reports, and an honest treatment of the fact that a
+hardware run cannot retune per step without knowing $B$ in advance --- though
+$B$ \emph{is} known in advance in TEM, which is the interesting part.
+
+\subsection*{O3 --- Truncation is not yet excluded, and there is no
+$\chi$-convergence study}
+
+From step~3 onward $\mathcal{M}^\dagger$ sits exactly at the $\chi=400$ cap,
+and the diagnostic fires at every subsequent step. The exact bond of the map
+at $n=10$ is $16^5 \gg 400$, so the cap is unavoidable at this $n$ --- which
+means the per-point ``truncation-limited'' flag is currently vacuous rather
+than informative.
+
+This matters for O1 specifically: a truncated $\mathcal{M}^\dagger$ could in
+principle manufacture the small high-$x/y$-weight coefficients that dominate
+$\mathbb{E}[\xi^2]$. \textbf{The decisive experiment is a $\chi$ sweep at fixed
+step} --- $\chi \in \{100,200,400,800\}$ --- asking whether
+$\mathbb{E}[\xi^2]$ converges. If it does, O1 stands; if it grows with $\chi$,
+the effect is real and larger still; if it shrinks, O1 is a truncation
+artefact. This is the highest-value single piece of unrun work. A companion
+run at $n=6$, where the map can be represented exactly, would settle it
+outright.
+
+\subsection*{O4 --- Self-validation \textnormal{(closed)}}
+
+The package's tests used to import \code{test\_tem\_mpo\_SPL\_TN.py} as their
+oracle, so retiring the monolith would not have failed the suite --- it would
+have stopped it running. Worse, every check compared a tensor network against
+another tensor network, and the two scripts that check against a \emph{dense}
+density matrix had no counterpart in \code{tem/}.
+
+\textbf{Both are now closed.} \code{tem/tests/dense.py} is an independent
+reference implementation, ${\sim}390$ lines, which imports nothing from
+\code{tem} so that no convention can leak across. It carries states as
+$2^n\!\times\!2^n$ density matrices, applies noise by its definition
+$\rho \mapsto w\rho + (1-w)P\rho P$ one generator at a time, assembles
+$\mathcal{M}$ as a $4^n\!\times\!4^n$ Pauli-basis matrix from the recursion,
+and obtains the shadow moments by enumerating all $K^n$ POVM outcomes and
+summing --- no factorisation, no contraction. It is exponential by
+construction, and capped at $n=4$ for anything that builds a superoperator.
+
+\code{tem/tests/test\_dense.py} checks the package against it: conventions,
+gate superoperators, generator MPOs, the noisy forward evolution, all three
+mitigation routes, the frames, \code{exact\_moments}, per-shot \code{eval\_xi},
+the sampler's law, and the Eq.~(B.3) conditioning. Agreement is round-off
+throughout (table above). Two internal claims are also promoted from assumption
+to check: that an SPL channel is diagonal in the Pauli basis, verified against
+a brute-force superoperator at $n=3$; and that the sampler's empirical law sits
+at the multinomial floor rather than merely ``close to'' the exact one.
+
+\code{tem/tests/\_root.py} and its five imports are deleted. The suite was then
+re-run with every root module raising on import: \textbf{9/9 pass}. No module
+under \code{tem/}, source or test, now depends on anything outside the package.
+
+\subsection*{O5 --- Smaller open items}
 
 \begin{itemize}[leftmargin=1.4em, nosep]
-\item For \textbf{even $n$ the reshape is a no-op}: at $n=4$,
-      $d_l^2 = d_r^2 = 256 = 4^n$. The ``compression'' is a plain low-rank
-      truncation of $\mathcal{M}$ as a matrix --- a global operator-rank
-      approximation, not a bond truncation.
-\item On a \textbf{pure product PTM}, whose true MPO bond across the middle is
-      exactly $1$, the library's cut has \bad{full rank 256} while the correct
-      interleaved cut has \ok{rank 1}. So the routine cannot exploit tensor
-      structure even when the structure is perfect.
+\item Cost: a 20-step run at $\chi=400$ measuring every step takes ${\sim}4$~h;
+      the paper measures 6 points, so ${\sim}3.3\times$ of that work is
+      unnecessary. \code{SweepConfig.measure\_steps} now exists to express
+      this; \code{PaperConfig} should use it by default.
+\item \code{cotengra} contraction-order optimisation: not integrated.
+\item Light-cone truncation: belongs in the reference arm only; not exploited
+      anywhere.
+\item \code{qibo} dependency: only used for printing circuits, and already
+      absent from \code{tem/}. The root scripts still import it.
 \end{itemize}
 
-\begin{lstlisting}[language=Python]
-n = 4; P = kron of four random 4x4 blocks     # true MPO bond across middle = 1
-lib  cut rank: 256   top5 sv: [108.67 64.08 63.78 58.50 46.26]
-true cut rank:   1   top5 sv: [208.08  0.     0.     0.     0.  ]
-\end{lstlisting}
+% ============================================================================
+\section{Retrospective: the script and \texorpdfstring{\code{tem\_library\_2}}{tem library 2}}
+\label{sec:compare}
 
-Note also that \code{\_compress\_ptm} \emph{returns a dense
-$4^n\!\times\!4^n$ matrix}, so \code{chi\_max} never bounds memory. And the
-\code{MPO} class is a misnomer: \code{compose\_left/right} are dense matmuls,
-and \code{compress()} decomposes to tensors that the very next
-\code{to\_full\_matrix()} contracts straight back. \emph{The package never
-operates in MPO form.} Its \code{mpo\_svd\_decompose} does implement the
-interleaving correctly --- it is simply not the routine \code{TEM} calls.
+Kept brief, because the decision is made and executed.
 
-\subsection{What the old package has that the script does not}
+\code{tem\_library\_2} implemented \emph{the same recursion}~\eqref{eq:rec} and
+almost nothing else in common. It was superseded for reasons that were
+structural, not stylistic:
 
-This is the part worth keeping, and it is not small:
-typed \code{Gate}/\code{Layer}/\code{Circuit} with a gate library and
-\code{dagger()}; \code{NoiseModel} with named constructors and a per-layer
-interface; an \code{ICPOVM} abstract base with subclasses; a \code{TEMResult}
-dataclass with \code{summary\_dict()}; a \code{TEMPipeline} offering
-\code{chi\_max\_sweep}, \code{benchmark}, \code{compare\_to\_pec} and
-\code{run\_multiple\_observables}; a \code{NoiseCharacterizer}; and a 974-line,
-69/69-passing suite that needs no \code{pytest}.
+\begin{itemize}[leftmargin=1.4em, nosep]
+\item it built $\mathcal{M}$ as a \textbf{dense $4^n\!\times\!4^n$ PTM}, usable
+      to $n \approx 5$--$6$;
+\item it inverted the \emph{composed} noise numerically
+      (\code{np.linalg.solve}) rather than each generator analytically;
+\item its \code{\_compress\_ptm} did not truncate a bond dimension at all. A
+      flat \code{reshape(d\_l**2, d\_r**2)} mixes row and column indices
+      instead of interleaving $(\alpha_q,\beta_q)$ per site; for even $n$ the
+      reshape is a no-op, and on a pure product PTM --- true MPO bond $1$ ---
+      the library's cut has \bad{full rank 256} where the correct interleaved
+      cut has \ok{rank 1}. It also returned a dense matrix, so \code{chi\_max}
+      never bounded memory;
+\item its \code{sparse\_pauli\_lindblad} built only single-qubit Dirichlet
+      random Pauli channels --- no two-qubit generators, no $\lambda$. Not SPL;
+\item its POVM sampler fell back to product marginals beyond $n=6$, silently;
+\item its \code{Layer} rejected two gates touching the same qubit, which would
+      reject the paper's own circuit.
+\end{itemize}
 
-By contrast the script is a flat 1560-line module: module-level \code{ALLCAPS}
-config, \code{if SINGLE\_DEPTH\_DIAGNOSTICS:} blocks that execute at import
-time, results delivered by \code{print()}, and a sweep hard-coded in
-\S9. \textbf{It is excellent physics in a shape that cannot be imported,
-parameterised, or tested.} The two codebases are almost exactly complementary:
-the old package has the structure and the wrong mathematics; the script has the
-right mathematics and no structure.
+What it got \emph{right} has been carried into \code{tem/}: typed
+\code{Gate}/\code{Layer}/\code{Circuit}, a per-layer noise interface, an
+IC-POVM frame abstraction, structured result records, sweep/benchmark
+ergonomics, and a test suite that needs no \code{pytest}. The two codebases
+were almost exactly complementary --- the old package had the structure and the
+wrong mathematics; the script had the right mathematics and no structure --- and
+the library is the intersection of the two right halves.
 
 % ============================================================================
-\section{Designing the next library}
+\section{The library as built}
 \label{sec:design}
 
 \subsection{Guiding principle}
 
-\emph{The representation is the thing to abstract, not the algorithm.} The old
-package abstracted the workflow (\code{TEMPipeline}) over a fixed, dense
-representation; the representation was where every scalability and correctness
-problem lived. Invert that. Fix one Liouville convention, make every object a
-tensor network in it, and let the workflow be a thin declarative shell.
+\emph{The representation is the thing to abstract, not the workflow.}
+\code{tem\_library\_2} abstracted the workflow over a fixed dense
+representation, and the representation was where every scalability and
+correctness problem lived. \code{basis.Representation} inverts that: one
+object fixes the convention, \code{PTM} and \code{VEC} are instances of it, and
+every other module takes \code{rep} as an argument.
 
-A second principle, learned from O1/O2: \emph{every result must carry its own
-provenance and diagnostics}. The step-3 anomaly is only interpretable because
-the script happens to print bond dimensions and $\Tr[\rho]$. That information
-must be returned in a structured form, not printed.
+A second principle, learned from O1: \emph{every result carries its own
+provenance}. The step-3 story was only decidable because bond dimensions,
+$\Tr[\rho]$ and the weight spectrum are returned as structured data attached to
+each record, not printed.
 
-\subsection{Proposed module layout}
+\subsection{Module layout, as implemented}
 
 \begin{center}\small
-\begin{longtable}{p{2.7cm} p{10.6cm}}
+\begin{longtable}{p{2.5cm} r p{9.9cm}}
 \toprule
-\textbf{module} & \textbf{contents and rationale} \\
+\textbf{module} & \textbf{lines} & \textbf{contents} \\
 \midrule
 \endhead
-\code{tem.liouville}
-& The one convention, fixed once and tested: row-major $\alpha = 2a+b$,
-  \code{vec\_zero}, \code{vec\_identity}, \code{super\_1q}, \code{super\_2q}
-  (the \code{einsum} form, \emph{not} \code{kron}), the $[0,2,1,3]$ transpose,
-  and the non-conjugating inner product. Every K1 trap gets a unit test here
-  and is never re-derived elsewhere. Also hosts the documented change of basis
-  to the Pauli/PTM representation (\code{todo.md}~\#7), needed for the
-  block-diagonal sector-preserving structure. \\[3pt]
-
-\code{tem.channels}
-& A \code{Channel} protocol: \code{as\_mpo(n, chi)}, \code{inverse()},
-  \code{gamma\_pec()}, \code{ptm\_eigenvalue(pauli\_string)}.
-  Implementations: \code{SPLGenerator} (bond-2, \emph{analytic} inverse),
-  \code{SPLChannel}, \code{PauliChannel}, \code{DepolarizingChannel}, and
-  \code{LearnedMPOChannel} wrapping an arbitrary MPO whose inverse is obtained
-  variationally. \textbf{Contract:} \code{inverse()} declares whether it is
-  exact or approximate. This is the seam where the 18-June roadmap (learn the
-  inverse noise MPO from 2-body marginals) plugs in without touching anything
-  else, and where non-Pauli noise arrives. \\[3pt]
-
-\code{tem.circuit}
-& Keep the old package's typed \code{Gate}/\code{Layer}/\code{Circuit}, with
-  two changes. (i) \code{Layer} is the \emph{noise-bearing sub-layer}:
-  \code{Layer(ops, channel, name)} --- the script's dict promoted to a
-  dataclass. (ii) \textbf{Drop the disjoint-qubit constraint}, which would
-  reject the paper's own circuit. Builders: \code{tfim\_trotter}, \code{ry\_cz},
-  \code{from\_qasm} (note: the old \code{\_\_init\_\_} advertises
-  \code{Circuit.from\_qasm} in its quickstart but \emph{no such method
-  exists} --- either implement it or delete the claim). \\[3pt]
-
-\code{tem.map}
-& \code{MitigationMap(circuit, chi, compressor)} exposing all three routes of
-  \S2 behind one interface: \code{apply\_to\_state}, \code{apply\_to\_observable},
-  \code{as\_mpo}. The route becomes an argument, not a module constant.
-  Returns \code{bond\_reached}, \code{hit\_cap}, and per-layer timings
-  alongside the object. \textbf{Invariant, asserted in tests:} inversion is
-  always applied to the smallest analytic object and never to a composed or
-  truncated one (K2, \code{todo.md}~\#13). \\[3pt]
-
-\code{tem.povm}
-& \code{Frame} objects --- \code{PauliFrame(px,py,pz)}, \code{SICFrame} ---
-  carrying \code{effects}, \code{duals}, the per-letter variance factors, and
-  crucially \code{second\_moment\_tensor()} $\to T[a,b,c]$. That tensor is what
-  turns the frame from a guessed constant into an \emph{optimisable} object
-  (O2). A \code{frame.optimise\_against(vec\_B)} helper is the natural home for
-  the open work. \\[3pt]
-
-\code{tem.estimator}
-& \code{sample\_outcomes(state, n\_shots)} and \code{evaluate(kernel, outcomes)}
-  kept strictly separate (K6), plus \code{shadow\_norm\_exact(vec\_rho, vec\_B)}
-  --- the three-layer contraction that replaces sampling the variance
-  entirely. Memory budgeting is a policy object, not a global. \\[3pt]
-
-\code{tem.reference}
-& The exact / unmitigated arms, explicitly separated from the mitigation map.
-  \textbf{This is where light-cone truncation belongs and nowhere else}
-  (\code{todo.md}~\#9). Also hosts the dense $n\!\le\!4$ backend, demoted to a
-  test oracle --- which is essentially what \code{test\_tem\_mpo\_SPL.py}
-  already is. \\[3pt]
-
-\code{tem.sweep}
-& The figure producer. Declarative: a sweep is a list of configs plus a
-  snapshot-reusing forward pass, returning tidy records and caching to
-  \code{.npz}. Every future figure is a sweep over \emph{something} --- depth,
-  $\chi$, shots, POVM bias, $n$ --- so \S9 of the script should be an object,
-  not a script section. \\[3pt]
-
-\code{tem.diagnostics}
-& $\Tr[\rho]$ guard, bond-vs-cap saturation, $\xi^2$ tail concentration.
-  Structured warnings \emph{attached to the result record}, so a sweep can
-  programmatically flag ``this point is truncation error, not physics''. Given
-  O1, this is not a nicety. \\[3pt]
-
-\code{tem.backend}
-& Contraction-path and compression policy: exact SVD vs.\ randomised SVD
-  (\code{todo.md}~\#12), \code{cotengra} path optimisation
-  (\code{todo.md}~\#10), fixed-$\chi$ vs.\ fixed-cutoff. Isolated so these can
-  be benchmarked without touching physics code. \\
+\code{basis} & 409 &
+  \code{Representation}: PTM and Liouville conventions, superoperators
+  (\code{einsum}, not \code{kron}), the $[0,2,1,3]$ transpose, the
+  non-conjugating inner product, \code{zero\_state}, \code{expect}. Hosts
+  \code{production\_ptm\_dtype} (K12). \\
+\code{channels} & 315 &
+  \code{SPLGenerator}/\code{SPLChannel} with analytic inverse, exact bond-2
+  MPOs, \code{gamma\_pec}, \code{eigenvalue}, Appendix-O draws and
+  \code{parse\_rate\_table}. \emph{The seam where learned or non-Pauli noise
+  will plug in.} \\
+\code{circuit} & 175 &
+  Typed \code{Layer(ops, channel)} --- the noise-bearing sub-layer --- and
+  \code{Circuit}. Builders \code{tfim\_trotter}, \code{ry\_cz}. No
+  disjoint-qubit constraint. \\
+\code{compress} & 200 &
+  \code{CompressionPolicy}/\code{CompressionPlan} (K11) and the named plans
+  \code{paper\_appendix\_p}, \code{legacy\_core}, \code{exact\_plan}. \\
+\code{map} & 245 &
+  All three routes of \S2 plus \code{MitigationMap}, which extends
+  $\mathcal{M}^\dagger$ layer by layer and reports \code{max\_bond} and
+  \code{hit\_cap}. \\
+\code{observable} & 66 &
+  \code{Observable} as a Pauli-term list; \code{global\_z}, \code{xx\_plus\_zz}. \\
+\code{povm} & 217 &
+  \code{Frame}, \code{PauliFrame(px,py,pz)}, \code{SICFrame}; effects, duals,
+  variance factors, completeness and frame defects. \\
+\code{estimator} & 267 &
+  \code{sample\_outcomes} / \code{eval\_xi} kept strictly separate (K6);
+  \code{exact\_moments} (the three-layer contraction that replaced sampling the
+  variance); \code{MemoryBudget}; the Hermiticity guard. \\
+\code{b3} & 270 &
+  Eq.~(B.3) by memoised exact conditional moments, and
+  \code{grouped\_measurement} for the genuinely shot-sampled protocol. \\
+\code{weights} & 217 &
+  Pauli-coefficient readout off the PTM MPS: \code{weight\_spectrum},
+  \code{shadow\_spectrum}, \code{shadow\_norm\_sq},
+  \code{optimal\_symmetric\_frame}, \code{hermiticity\_defect}. \emph{This is
+  the module that made \S\ref{sec:open} legible.} \\
+\code{diagnostics} & 226 &
+  \code{Checks} and \code{WeightReport}, merged per point; trace, bond-cap,
+  frame-condition and resolvability guards. \\
+\code{reference} & 144 &
+  Exact arms, separated from the map: dense state vector, \code{exact\_parity},
+  PEC trajectory sampling. \\
+\code{sweep} & 285 &
+  \code{SweepConfig} $\to$ \code{SweepPoint} records $\to$ \code{.npz}. Both
+  error protocols at every point; checkpoints after each step. \\
+\code{paper} & 319 &
+  \code{PaperConfig} and the transcribed Tables I/II --- the paper's
+  configuration as one value. \\
+\code{plot} & 170 &
+  Fig.~3b/3c from records or from a cached \code{.npz}. \\
+\code{tests.dense} & 388 &
+  \emph{Not part of the library.} The independent oracle of O4: dense density
+  matrices, dense superoperators, full enumeration of the POVM outcome space.
+  Imports nothing from \code{tem}, by design. \\
 \bottomrule
 \end{longtable}
 \end{center}
 
-\subsection{How different is this from \texorpdfstring{\code{tem\_library\_2}}{tem library 2}?}
+\subsection{What is still only in the scripts}
+\label{sec:gaps}
 
-\textbf{The skeleton survives; the skin and the organs do not.}
-
-\begin{itemize}[leftmargin=1.4em]
-\item \ok{\textbf{Port largely as-is}} (${\sim}20\%$ of the old package):
-      \code{Gate}, the gate library, \code{Circuit} scaffolding, the
-      \code{NoiseModel} per-layer interface, the \code{ICPOVM} ABC pattern,
-      \code{TEMResult}, \code{TEMPipeline}'s sweep/benchmark \emph{ergonomics},
-      and the no-\code{pytest} test-suite discipline.
-\item \bad{\textbf{Do not port}} (${\sim}50\%$): \code{tem\_core.TEM} (dense
-      recursion), \code{\_compress\_ptm} (broken cut), \code{mpo.MPO} /
-      \code{MPOLayer} (superseded by \code{quimb}), \code{sampling}'s dense
-      $\rho$, \code{NQubitICPOVM}'s enumeration and marginal fallback,
-      \code{estimate\_expectation\_local}'s $4^n$ tensor,
-      \code{noise.sparse\_pauli\_lindblad} (not SPL).
-\item \textbf{Rewrite from the script} (${\sim}30\%$, and this is the physics):
-      everything in \code{liouville}, \code{channels}, \code{map},
-      \code{estimator}.
-\item \textbf{Genuinely new}: \code{povm.second\_moment\_tensor} and frame
-      optimisation, \code{estimator.shadow\_norm\_exact}, \code{diagnostics},
-      \code{backend}, and the \code{LearnedMPOChannel} seam.
-\item \textbf{Held back deliberately}: \code{characterization.py} --- the RB
-      fit and tomography paths are placeholders and orthogonal to the current
-      line. Revisit only when the noise-learning roadmap actually needs them.
-\end{itemize}
-
-\subsection{Flexibility checklist}
-
-The architecture above is chosen so that each open item lands in exactly one
-module:
+An audit against the root scripts leaves five items outstanding. They are
+listed here because each is a small, well-defined task, and because together
+they are the precondition for retiring the monolith.
 
 \begin{center}\small
-\begin{tabular}{p{7.6cm} p{5.4cm}}
+\begin{tabular}{p{5.2cm} p{8.6cm}}
 \toprule
-\textbf{requirement} & \textbf{lands in} \\
+\textbf{missing from \code{tem/}} & \textbf{why it matters} \\
 \midrule
-Exact shadow norm; optimise $(p_x,p_y,p_z)$ against $B$ (O2)
-& \code{povm} + \code{estimator} \\
-Non-Pauli noise, non-Clifford entangling gates
-& \code{channels} (generic MPO channel) \\
-Learn the inverse-noise MPO from 2-body marginals
-& \code{channels.LearnedMPOChannel} + \code{tem.learning} \\
-Randomised SVD, \code{cotengra}, path tuning
-& \code{backend} \\
-Light-cone truncation (reference arm only)
-& \code{reference} \\
-PTM / Pauli-basis representation, block structure
-& \code{liouville} (change of basis) \\
-$\chi$-convergence and route (direct vs.\ MPO) studies
-& \code{sweep} + \code{diagnostics} \\
-Many observables against one circuit
-& \code{map.as\_mpo} (observable-agnostic, K4) \\
-Drop \code{qibo}
-& falls out --- it is only used for printing \\
+
+Unmitigated shot error &
+  The paper's unmitigated bar is a direct $Z$-basis binomial measurement; the
+  package reports the IC-shadow raw error, a different and larger quantity. \\
+PEC as a result &
+  \code{reference.pec\_trajectory} samples one trajectory; nothing averages
+  $Q$ of them, and \code{plot.fig3} has no PEC data series. \\
+Fig.~3(a) circuit diagram &
+  \code{plot.fig3} draws panels b and c only. \\
+Two routes to $B$, cross-checked &
+  The script builds $B$ directly \emph{and} via the MPO and compares them at
+  equal $\chi$; the package has both routes but no sweep uses them together. \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -718,23 +788,24 @@ Drop \code{qibo}
 \subsection{Suggested sequencing}
 
 \begin{enumerate}[leftmargin=1.6em]
-\item Finish testing the script. Specifically: run the SIC diagnostic at
-      step~3 (O1), and implement the exact $\mathbb{E}[\xi^2]$ contraction
-      (O2). \textbf{Both belong in the script, not the library} --- they change
-      what the library needs to expose, and building \code{povm} before knowing
-      whether the frame must be optimised against $B$ would design the wrong
-      interface.
-\item Extract \code{liouville} + \code{channels} first, with the script
-      importing them. This is the highest-risk, highest-value extraction and it
-      can be validated by re-running the Fig.~3 sweep and diffing against the
-      cached \code{.npz} --- a free, exact regression test.
-\item Then \code{map}, \code{estimator}, \code{reference}. At this point the
-      script becomes a thin driver.
-\item Then \code{sweep}, \code{diagnostics}, \code{backend}, and finally the
-      typed \code{circuit} layer ported from \code{tem\_library\_2}.
-\item Retire \code{tem\_library\_2} to \code{legacy/} with a note pointing at
-      \S\ref{sec:compare}, or delete it once \code{reference} covers the dense
-      $n\!\le\!4$ oracle.
+\item \textbf{Settle O3.} Run the $\chi$ sweep at fixed step, and the $n=6$
+      exact-map run. Until this is done, the headline of \S\ref{sec:open} has
+      an unexcluded alternative explanation, and everything downstream inherits
+      that uncertainty. Cheap: both are small runs.
+\item \ok{\textbf{Close O4.}} \emph{Done} --- see O4. The package stands
+      alone; retiring the monolith is now a decision rather than a blocker.
+\item \textbf{Commit the in-flight work} --- the \code{float64} dtype switch,
+      \code{measure\_steps}, and the sampled Eq.~(B.3) arm are implemented but
+      uncommitted --- then re-run the 5-step sweep and diff against the cached
+      \code{.npz} as a free exact regression test.
+\item \textbf{Produce the full figure.} 20 steps at the paper's six measurement
+      points, on OpenBLAS, with both overhead protocols recorded. With
+      \code{float64} and \code{measure\_steps} this is a ${\sim}1$~h job rather
+      than the ${\sim}4$~h that was cancelled.
+\item \textbf{Then decide the O2 question}: whether the next figures report the
+      paper's fixed frame, the per-step optimum, or both. This determines
+      whether the project's contribution is framed as a reproduction with a
+      caveat, or as a correction with a remedy.
 \end{enumerate}
 
 \end{document}
