@@ -23,7 +23,7 @@ np.seterr(all="ignore")   # Accelerate emits spurious matmul warnings here
 
 from tem import diagnostics as diag
 from tem import plot, reference, sweep
-from tem.basis import PTM
+from tem.basis import BLAS_NAME, PTM
 from tem.paper import PAPER
 
 
@@ -108,9 +108,17 @@ def validate(steps=2, small_n=4, small_chi=256):
 
 
 def run(steps=None, stem="fig3_paper", tune_frame=False, b3_runs=200):
+    if not np.issubdtype(PTM.dtype, np.floating):
+        raise RuntimeError(
+            "The full randomized-SVD run requires real float64 PTMs. "
+            f"This NumPy uses {BLAS_NAME!r}; Apple Accelerate's float64 "
+            "path is known to fail at depth. Use a macOS OpenBLAS environment "
+            "or run on Linux/OpenBLAS."
+        )
     steps = steps or PAPER.n_trotter
     circ = PAPER.circuit(n_trotter=steps)
     plan = PAPER.compression()
+    print(f"PTM dtype: {PTM.dtype.name}; BLAS: {BLAS_NAME}")
     print(f"circuit: {circ}\ncompression (Appendix P):\n{plan.summary()}")
     print(f"frame: {PAPER.povm_frame()}   shots: {PAPER.total_shots:,}\n")
 

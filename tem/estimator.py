@@ -35,6 +35,32 @@ from dataclasses import dataclass
 
 import numpy as np
 
+
+XI_IMAG_ATOL = 1e-8
+XI_IMAG_RTOL = 1e-10
+
+
+def _real_estimator_values(values):
+    """Project numerical roundoff onto a real Hermitian estimator.
+
+    The absolute-plus-relative guard permits scale-amplified roundoff from a
+    biased POVM frame but rejects a genuinely non-Hermitian observable.
+    """
+    values = np.asarray(values)
+    if not np.iscomplexobj(values):
+        return values
+    imag_max = float(np.max(np.abs(values.imag), initial=0.0))
+    real_scale = max(1.0, float(np.max(np.abs(values.real), initial=0.0)))
+    allowed = XI_IMAG_ATOL + XI_IMAG_RTOL * real_scale
+    if imag_max > allowed:
+        raise ValueError(
+            "Hermitian estimator acquired a complex component: "
+            f"max |Im|={imag_max:.3e}, real scale={real_scale:.3e}, "
+            f"relative defect={imag_max / real_scale:.3e}, "
+            f"allowed={allowed:.3e}"
+        )
+    return values.real
+
 from .basis import PTM
 from .povm import PauliFrame
 
@@ -176,7 +202,7 @@ def eval_xi(BT_dual, ks, budget=DEFAULT_BUDGET):
         xi_L = np.ones((b - a, 1), dtype=complex)
         for q in range(n):
             xi_L = np.einsum('sl,slr->sr', xi_L, BT_dual[q][ks[a:b, q]])
-        out[a:b] = xi_L.squeeze(axis=1).real
+        out[a:b] = _real_estimator_values(xi_L.squeeze(axis=1))
     return out
 
 

@@ -102,5 +102,13 @@ try:
 except ValueError:
     print("  [ok ] _real raises on a genuinely complex value")
 
+print("\nproduction PTM dtype follows the BLAS backend")
+chk("Accelerate -> complex128 validation dtype",
+    int(ptm.production_ptm_dtype("accelerate") is np.complex128), 1)
+chk("OpenBLAS -> float64 Hermitian dtype",
+    int(ptm.production_ptm_dtype("scipy-openblas") is np.float64), 1)
+chk("module PTM matches detected BLAS",
+    int(ptm.PTM.dtype == np.dtype(ptm.production_ptm_dtype())), 1)
+
 print("\n" + ("ALL PASS" if FAIL == 0 else f"{FAIL} FAILURES"))
 sys.exit(1 if FAIL else 0)

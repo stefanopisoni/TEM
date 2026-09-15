@@ -38,6 +38,32 @@ Conventions, fixed here once:
 
 import numpy as np
 
+
+def numpy_blas_name():
+    """Return the NumPy BLAS implementation used by this environment."""
+    config = getattr(np.__config__, "CONFIG", {})
+    return str(config.get("Build Dependencies", {}).get("blas", {}).get(
+        "name", "unknown"
+    )).lower()
+
+
+BLAS_NAME = numpy_blas_name()
+
+
+def production_ptm_dtype(blas_name=BLAS_NAME):
+    """Select the safe dtype for randomized-SVD PTM compression.
+
+    Real PTMs keep Quimb's randomized trial subspace real and therefore
+    preserve Hermiticity.  The one exception is NumPy linked against Apple
+    Accelerate: its float64 path is known to diverge at n=10, chi=400, so that
+    backend remains complex128 for cheap validation and is rejected by the
+    full Figure 3 runner.
+    """
+    name = str(blas_name).lower()
+    if name == "unknown" or "accelerate" in name:
+        return np.complex128
+    return np.float64
+
 I2 = np.eye(2, dtype=complex)
 X = np.array([[0, 1], [1, 0]], dtype=complex)
 Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
@@ -175,9 +201,9 @@ class Representation:
         its Liouville amplitudes in the {|a><b|} basis, alpha = 2a + b.
     dtype : numpy dtype
         Working dtype.  Every PTM object is mathematically real, but the
-        default stays complex128: on numpy 2.2.6 linked against Apple
-        Accelerate the real path diverges and segfaults at n=10, chi=400.
-        See the note in ``test_tem_mpo_SPL_TN.py``.
+        The module-level :data:`PTM` selects float64 on known non-Accelerate
+        BLAS implementations.  With Apple Accelerate it stays complex128 for
+        cheap validation, while the full randomized-SVD runner is blocked.
     """
 
     __slots__ = ("name", "dtype")
@@ -379,5 +405,5 @@ class Representation:
 _PAULI_VEC_TABLE = {L: PAULI_VEC[i] for i, L in enumerate(LABELS)}
 
 #: The two representations, ready to use.
-PTM = Representation("ptm")
+PTM = Representation("ptm", dtype=production_ptm_dtype())
 VEC = Representation("vec")

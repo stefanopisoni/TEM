@@ -76,6 +76,19 @@ quimb 1.13.0 · qibo 0.3.2 · qibotn 0.0.7 · jax 0.10.0
 
 `tem_library_2` itself needs only numpy + scipy.
 
+The full randomized-SVD Figure 3 run requires a real `float64` PTM pipeline.
+The cluster's OpenBLAS environment provides that path.  The current macOS
+`qibo_stable` environment links NumPy against Apple Accelerate, whose float64
+tensor path is unstable at n=10, chi=400; the runner therefore permits fast
+validation there but blocks the full run.  For a full Mac run, create an
+OpenBLAS environment, for example:
+
+```bash
+conda create -n tem_openblas -c conda-forge --strict-channel-priority \
+  python=3.11 numpy=2.2.6 scipy=1.17.1 matplotlib=3.10.9 quimb=1.13.0 \
+  "libblas=*=*openblas"
+```
+
 ## Docs
 
 `reports-slides/` — LaTeX sources and compiled PDFs:

@@ -177,6 +177,10 @@ plan.state.compress_(rho)
 
 `RuntimeWarning: divide by zero / overflow encountered in matmul` appears from
 `numpy 2.2.6` linked against Apple Accelerate, including inside quimb. It is
-benign in the checks here (compared quantities still agree to 1e-14) but it is
-plausibly the same root cause as the float64 instability documented in
-`test_tem_mpo_SPL_TN.py`, which is why the PTM path runs complex128.
+benign in the small checks here, but the float64 path diverges at n=10,
+chi=400.  Storing the real PTM as complex128 is not a production workaround:
+Quimb then draws a complex randomized-SVD trial subspace and the rank-truncated
+map need not remain Hermitian.  `PTM` therefore selects float64 on OpenBLAS,
+while the full Fig. 3 runner blocks Apple Accelerate and unknown BLAS backends.
+Validation still runs on those backends.  A full local Mac run needs a NumPy
+environment linked against OpenBLAS; the cluster environment already qualifies.
