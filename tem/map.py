@@ -179,7 +179,7 @@ def channel_inverse_mpo(channel, n, policy, rep=PTM):
     return M
 
 
-def extend_mpo(M, layers, n, plan, rep=PTM):
+def extend_mpo(M, layers, n, plan, rep=PTM, noise_inverse=None, hook=None):
     """Continue the middle-out recursion on an existing M^dag.
 
     The recursion depends only on M_{l-1}^dag and layer l, so extending a
@@ -190,22 +190,34 @@ def extend_mpo(M, layers, n, plan, rep=PTM):
     already passes through M^dag at every intermediate depth, and those are
     exactly the depths a sweep plots.  It is not an approximation, it is not
     discarding the intermediates.
+
+    ``noise_inverse`` maps ``id(channel)`` to a prebuilt Lambda^-1 MPO; the
+    paper's circuits carry one channel per *unique* cnot layer, so without it
+    a 100-layer run recomposes the same 1191-generator MPO 100 times.
+    ``hook(layer_index, M)`` is called after each layer, which is where a long
+    run gets its progress and its checkpoints.
     """
-    for L in layers:
-        noise_inv = channel_inverse_mpo(L.channel, n, plan.noise_mpo, rep)
+    for i, L in enumerate(layers, start=1):
+        noise_inv = None if noise_inverse is None else noise_inverse.get(id(L.channel))
+        if noise_inv is None:
+            noise_inv = channel_inverse_mpo(L.channel, n, plan.noise_mpo, rep)
         V = layer_mpo(L.ops, n, plan.layer_mpo, rep)
         V_inv = layer_mpo(L.ops, n, plan.layer_mpo, rep, inverse=True)
         M = plan.map_mpo.apply(M, V_inv)      # M . V^-1
         M = plan.map_mpo.apply(V, M)          # V . (M . V^-1)
         M = plan.map_mpo.apply(noise_inv, M)  # Lambda^-1 . (...)
+        if hook is not None:
+            hook(i, M)
     return M
 
 
-def build_mpo(circuit, plan, rep=PTM):
+def build_mpo(circuit, plan, rep=PTM, noise_inverse=None, hook=None):
     """M^dag as a single MPO, by the middle-out recursion from M_1^dag."""
     n = circuit.n_qubits
-    M = channel_inverse_mpo(circuit[0].channel, n, plan.noise_mpo, rep)
-    return extend_mpo(M, circuit.layers[1:], n, plan, rep)
+    first = None if noise_inverse is None else noise_inverse.get(id(circuit[0].channel))
+    M = (first.copy() if first is not None
+         else channel_inverse_mpo(circuit[0].channel, n, plan.noise_mpo, rep))
+    return extend_mpo(M, circuit.layers[1:], n, plan, rep, noise_inverse, hook)
 
 
 # --- a small carrier for the sweep ------------------------------------------
@@ -218,15 +230,21 @@ class MitigationMap:
     truncation error".
     """
 
-    def __init__(self, circuit, plan=None, rep=PTM):
+    def __init__(self, circuit, plan=None, rep=PTM, noise_inverse=None):
         self.circuit = circuit
         self.plan = plan if plan is not None else legacy_core()
         self.rep = rep
+        self.noise_inverse = noise_inverse
         self.mpo = None
         self.depth_built = 0
         self.bond_history = []
 
-    def extend_to(self, depth):
+    def _noise_inv(self, channel):
+        hit = None if self.noise_inverse is None else self.noise_inverse.get(id(channel))
+        return hit.copy() if hit is not None else channel_inverse_mpo(
+            channel, self.circuit.n_qubits, self.plan.noise_mpo, self.rep)
+
+    def extend_to(self, depth, hook=None):
         """Build or extend M^dag up to ``depth`` layers.  Returns self."""
         if depth < self.depth_built:
             raise ValueError("cannot shrink a MitigationMap; build a new one")
@@ -234,13 +252,17 @@ class MitigationMap:
             return self
         n = self.circuit.n_qubits
         if self.mpo is None:
-            self.mpo = channel_inverse_mpo(
-                self.circuit[0].channel, n, self.plan.noise_mpo, self.rep)
+            self.mpo = self._noise_inv(self.circuit[0].channel)
             self.depth_built = 1
             self.bond_history.append(self.mpo.max_bond())
+            if hook is not None:
+                hook(1, self.mpo)
         new = self.circuit.layers[self.depth_built:depth]
         if new:
-            self.mpo = extend_mpo(self.mpo, new, n, self.plan, self.rep)
+            offset = self.depth_built
+            self.mpo = extend_mpo(
+                self.mpo, new, n, self.plan, self.rep, self.noise_inverse,
+                None if hook is None else (lambda i, M: hook(offset + i, M)))
             self.depth_built = depth
             self.bond_history.append(self.mpo.max_bond())
         return self

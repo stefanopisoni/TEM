@@ -73,6 +73,7 @@ class Fig4Config:
     n_qubits: int = 100
     depths: Tuple[int, ...] = tuple(range(0, 101, 5))
     chi: int = 700
+    svd_method: str = "svd"     # "rsvd" is the paper's App. P choice
     n_shots: int = 300_000
     zne_gains: Tuple[float, ...] = reference.ZNE_GAINS
     zne_boot: int = 100
@@ -81,6 +82,12 @@ class Fig4Config:
     seed_noise: int = 2307
     seed_circuit: int = 11740
     seed_shots: int = 4
+    #: "observable" pushes M^dag's factors through A (cheap here -- see the
+    #: module docstring); "map" builds M^dag as a standalone MPO first, which
+    #: is Appendix M's algorithm and what the paper's bond dimension 700 is
+    #: for.  The two compute the same scalar.
+    route: str = "observable"
+    with_zne: bool = True
 
     @property
     def max_depth(self) -> int:
@@ -112,7 +119,8 @@ class Point:
     gamma_tn: float             # amplification read off B = M^dag(A)
     gamma_exact: float          # prod_l 1 / f_l
     residual: float             # || B - gamma A || / |gamma|
-    max_bond: int
+    max_bond: int               # bond of vec(B)
+    map_bond: int               # bond of the standalone M^dag; 0 if unbuilt
     zne: float
     zne_lo: float
     zne_hi: float
@@ -139,15 +147,32 @@ class Point:
 ARMS = ("high", "low")
 
 
-def run(cfg: Fig4Config, rep=PTM, verbose=True):
-    """The whole experiment: both observables, every depth, all three arms."""
+def run(cfg: Fig4Config, rep=PTM, verbose=True, checkpoint=None):
+    """The whole experiment: both observables, every depth, both arms of data.
+
+    Depth is the outer loop, so the two routes differ only in how ``B`` is
+    obtained at each depth:
+
+    ``route="observable"``
+        push M^dag's factors through A, once per (depth, observable).
+    ``route="map"``
+        extend the standalone M^dag by the layers since the last measured
+        depth, then apply it to each observable.  This is Appendix M's
+        algorithm; the recursion passes through every intermediate depth
+        anyway, so a sweep costs the same as the deepest point alone.
+
+    ``checkpoint(points)`` is called after each depth, which is what lets a
+    multi-day run be read while it is still going.
+    """
     circuit, ch_even, ch_odd = cfg.build()
-    plan = clifford_plan(cfg.chi)
+    plan = clifford_plan(cfg.chi, method=cfg.svd_method)
     rng = np.random.default_rng(cfg.seed_shots)
     tables = {}
 
     if verbose:
         print(f"circuit: {circuit}   chi = {cfg.chi}   shots = {cfg.n_shots:,}")
+        print(f"route:   {cfg.route}   map compression: {cfg.svd_method}   "
+              f"ZNE: {'on' if cfg.with_zne else 'off'}")
         print(f"noise:   {len(ch_even)} generators per layer, "
               f"gamma_bar - 1 = {st.gamma_bar(ch_even, cfg.n_qubits) - 1:.4g} "
               f"(even) / {st.gamma_bar(ch_odd, cfg.n_qubits) - 1:.4g} (odd)")
@@ -163,11 +188,26 @@ def run(cfg: Fig4Config, rep=PTM, verbose=True):
     fwd, _ = st.layer_strings(circuit, st.z_string(cfg.n_qubits))
     low = low_weight_observable(cfg.n_qubits)
 
+    mmap = None
+    if cfg.route == "map":
+        from tem.map import MitigationMap
+        mmap = MitigationMap(circuit, plan, rep, noise_inverse=noise_inverse)
+
+    def layer_hook(i, M):
+        if verbose:
+            print(f"    layer {i:>3}/{cfg.max_depth}  map bond {M.max_bond():>4}"
+                  f"  {time.perf_counter() - t_depth:8.1f}s", flush=True)
+
     points = []
-    for arm in ARMS:
-        for depth in cfg.depths:
+    for depth in sorted(cfg.depths):
+        sub = circuit[:depth]
+        t_depth = time.perf_counter()
+        if mmap is not None and depth:
+            mmap.extend_to(depth, hook=layer_hook)
+        t_map = time.perf_counter() - t_depth
+
+        for arm in ARMS:
             t0 = time.perf_counter()
-            sub = circuit[:depth]
             if arm == "high":
                 strings = fwd[:depth]
                 measured = fwd[depth - 1] if depth else st.z_string(cfg.n_qubits)
@@ -179,8 +219,15 @@ def run(cfg: Fig4Config, rep=PTM, verbose=True):
             noisy_mean = float(np.prod(f))
             gamma_exact = float(np.prod(1.0 / f)) if depth else 1.0
 
-            tn = st.tem_amplification(sub, measured, plan, rep,
-                                      noise_inverse=noise_inverse)
+            if mmap is None:
+                tn = st.tem_amplification(sub, measured, plan, rep,
+                                          noise_inverse=noise_inverse)
+                gamma_tn, residual, b_bond = tn.gamma, tn.residual, tn.max_bond
+                map_bond = 0
+            else:
+                gamma_tn, residual, b_bond = _score_map(mmap, measured, depth,
+                                                        plan, rep)
+                map_bond = 0 if mmap.mpo is None else int(mmap.max_bond)
 
             # One shot set, scored twice -- the unmitigated and the mitigated
             # arm differ only by the factor gamma, exactly as they do on
@@ -188,31 +235,50 @@ def run(cfg: Fig4Config, rep=PTM, verbose=True):
             signs = st.sample_signs(f, cfg.n_shots, rng)
             raw = float(signs.mean())
             raw_sd = float(signs.std(ddof=1) / np.sqrt(cfg.n_shots))
-            xi = tn.gamma * signs
+            xi = gamma_tn * signs
             tem = float(xi.mean())
             tem_sd = float(xi.std(ddof=1) / np.sqrt(cfg.n_shots))
 
-            zmeans = np.array([noisy_mean ** g for g in cfg.zne_gains])
-            zmed, zlo, zhi, _obs, zfail, zdrop = reference.zne_bootstrap(
-                zmeans, cfg.n_shots, cfg.zne_gains, cfg.zne_boot, rng)
+            if cfg.with_zne:
+                zmeans = np.array([noisy_mean ** g for g in cfg.zne_gains])
+                zmed, zlo, zhi, _obs, zfail, zdrop = reference.zne_bootstrap(
+                    zmeans, cfg.n_shots, cfg.zne_gains, cfg.zne_boot, rng)
+            else:
+                zmed = zlo = zhi = np.nan
+                zfail = zdrop = -1
 
             p = Point(arm=arm, depth=depth, weight=measured.weight,
                       gamma_pec=st.gamma_pec(sub, tables), exact=1.0,
                       noisy_mean=noisy_mean, noisy=raw, noisy_sd=raw_sd,
-                      tem=tem, tem_sd=tem_sd, gamma_tn=tn.gamma,
-                      gamma_exact=gamma_exact, residual=tn.residual,
-                      max_bond=tn.max_bond, zne=zmed, zne_lo=zlo, zne_hi=zhi,
-                      zne_fail=zfail, zne_dropped=zdrop,
-                      seconds=time.perf_counter() - t0)
+                      tem=tem, tem_sd=tem_sd, gamma_tn=gamma_tn,
+                      gamma_exact=gamma_exact, residual=residual,
+                      max_bond=b_bond, map_bond=map_bond, zne=zmed,
+                      zne_lo=zlo, zne_hi=zhi, zne_fail=zfail,
+                      zne_dropped=zdrop,
+                      seconds=(time.perf_counter() - t0
+                               + (t_map if arm == ARMS[0] else 0.0)))
             points.append(p)
             if verbose:
                 print(f"  {arm:>4} L={depth:>3}  w={p.weight:>3}  "
                       f"noisy={p.noisy:+.4f}  TEM={p.tem:+.4f}+-{p.tem_sd:.4f}  "
-                      f"ZNE={p.zne:+.4f}  gamma={p.gamma_tn:8.3f} "
-                      f"(exact {p.gamma_exact:8.3f}, rel "
-                      f"{abs(p.gamma_tn / p.gamma_exact - 1):.1e})  "
-                      f"bond={p.max_bond}  {p.seconds:5.1f}s", flush=True)
+                      f"gamma={p.gamma_tn:9.4f} (exact {p.gamma_exact:9.4f}, "
+                      f"rel {abs(p.gamma_tn / p.gamma_exact - 1):.2e})  "
+                      f"map bond={p.map_bond:>4}  B bond={p.max_bond}  "
+                      f"{p.seconds:7.1f}s", flush=True)
+        if checkpoint is not None:
+            checkpoint(points)
     return points, circuit
+
+
+def _score_map(mmap, measured, depth, plan, rep):
+    """B = M^dag(A) from the standalone map, and what it says about A."""
+    n = mmap.circuit.n_qubits
+    A = measured.as_observable().as_mps(n, rep)
+    B = A if depth == 0 else mmap.observable(A)
+    coeff = st.pauli_coefficient(B, measured.letters, rep) * measured.sign
+    norm = st.mps_norm(B, n)
+    residual = float(np.sqrt(max(norm ** 2 - coeff ** 2, 0.0)) / abs(coeff))
+    return float(coeff), residual, int(B.max_bond())
 
 
 # --- storage -------------------------------------------------------------------
@@ -416,6 +482,15 @@ def main(argv=None):
     ap.add_argument("--seed-noise", type=int, default=2307)
     ap.add_argument("--seed-circuit", type=int, default=11740)
     ap.add_argument("--seed-shots", type=int, default=4)
+    ap.add_argument("--route", choices=("observable", "map"),
+                    default="observable",
+                    help="observable: push M^dag through A. "
+                         "map: build M^dag standalone first (App. M)")
+    ap.add_argument("--svd-method", choices=("svd", "rsvd"), default="svd",
+                    help="compression of the accumulating map; rsvd is the "
+                         "paper's App. P choice")
+    ap.add_argument("--no-zne", action="store_true",
+                    help="skip the ZNE arm; exact, noisy and TEM only")
     ap.add_argument("--no-calibrate", action="store_true",
                     help="keep the drawn rates instead of matching "
                          "gamma_bar - 1 = 9.1e-4")
@@ -455,9 +530,17 @@ def main(argv=None):
         cfg = Fig4Config(n_qubits=a.n, depths=parse_depths(a.depths),
                          chi=a.chi, n_shots=a.shots, seed_noise=a.seed_noise,
                          seed_circuit=a.seed_circuit, seed_shots=a.seed_shots,
-                         calibrate_noise=not a.no_calibrate)
+                         calibrate_noise=not a.no_calibrate,
+                         route=a.route, with_zne=not a.no_zne,
+                         svd_method=a.svd_method)
         t0 = time.perf_counter()
-        points, circuit = run(cfg)
+
+        # A map-route run at chi = 700 is measured in days, so every depth is
+        # written out as it completes rather than only at the end.
+        def checkpoint(pts):
+            save(pts, cfg, f"{a.stem}.npz")
+
+        points, circuit = run(cfg, checkpoint=checkpoint)
         print(f"\ntotal {time.perf_counter() - t0:.1f}s")
         cols = to_arrays(points)
         save(points, cfg, f"{a.stem}.npz")

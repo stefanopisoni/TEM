@@ -249,11 +249,17 @@ def fig4(cols, title=None, figsize=(15.5, 3.6), n_show=10):
         c = arms[arm]
         order = np.argsort(c["depth"])
         L = np.asarray(c["depth"])[order]
-        zerr = np.vstack([np.abs(c["zne"] - c["zne_lo"]),
-                          np.abs(c["zne_hi"] - c["zne"])])[:, order]
-        h_zne = ax.errorbar(L, np.asarray(c["zne"])[order], yerr=zerr, fmt="-",
-                            color=ZNE_ORANGE, lw=1.6, marker="s", ms=4,
-                            capsize=2, label="ZNE", zorder=3)
+        # A run may skip the ZNE arm entirely (it is the comparison method,
+        # not the result); then its column is all-NaN and the series is simply
+        # absent rather than drawn as a gap.
+        has_zne = bool(np.isfinite(np.asarray(c["zne"], float)).any())
+        h_zne = None
+        if has_zne:
+            zerr = np.vstack([np.abs(c["zne"] - c["zne_lo"]),
+                              np.abs(c["zne_hi"] - c["zne"])])[:, order]
+            h_zne = ax.errorbar(L, np.asarray(c["zne"])[order], yerr=zerr,
+                                fmt="-", color=ZNE_ORANGE, lw=1.6, marker="s",
+                                ms=4, capsize=2, label="ZNE", zorder=3)
         h_tem = ax.errorbar(L, np.asarray(c["tem"])[order],
                             yerr=np.asarray(c["tem_sd"])[order], fmt="-",
                             color=GREEN, lw=1.8, marker="o", ms=4, capsize=2,
@@ -276,9 +282,10 @@ def fig4(cols, title=None, figsize=(15.5, 3.6), n_show=10):
         ax.grid(color=GRID, lw=0.6, alpha=0.7)
         # Explicit handles: matplotlib would otherwise list the two errorbar
         # containers after the plain lines, which is not the reading order.
-        ax.legend([h_zne, h_tem, h_noisy, h_exact],
-                  ["ZNE", "TEM", "noisy", "exact"],
-                  fontsize=8, frameon=False, loc="upper left", ncol=2)
+        handles = ([h_zne] if has_zne else []) + [h_tem, h_noisy, h_exact]
+        labels = (["ZNE"] if has_zne else []) + ["TEM", "noisy", "exact"]
+        ax.legend(handles, labels, fontsize=8, frameon=False,
+                  loc="upper left", ncol=2 if has_zne else 3)
 
     # -- d: the measurement overhead ---------------------------------------
     axd = axes[3]

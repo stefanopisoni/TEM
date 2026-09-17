@@ -201,7 +201,7 @@ def exact_plan() -> CompressionPlan:
 
 
 def clifford_plan(chi: int = 700, exact_bond: int = 4,
-                  cutoff: float = 1e-12) -> CompressionPlan:
+                  cutoff: float = 1e-12, method: str = "svd") -> CompressionPlan:
     """The scheme for the Fig. 4 stabiliser run.
 
     Two deliberate departures from :func:`paper_appendix_p`:
@@ -224,10 +224,15 @@ def clifford_plan(chi: int = 700, exact_bond: int = 4,
     cutoff, which is what truncates them back to bond 1 instead of letting
     them drift up to the cap.
     """
+    # ``method`` reaches only the accumulating map, which is the one object
+    # big enough for the choice to cost anything.  Appendix P uses rsvd there;
+    # at these sizes it is the difference between hours and days, and because
+    # the closed form is known the accuracy it trades away is measurable
+    # rather than assumed.
     exact = CompressionPolicy(max_bond=exact_bond, cutoff=0.0,
                               method="svd", fused=True)
     heavy = CompressionPolicy(max_bond=chi, cutoff=0.0,
-                              method="svd", fused=True)
+                              method=method, fused=True)
     mps = CompressionPolicy(max_bond=chi, cutoff=cutoff,
                             method="svd", fused=True)
     return CompressionPlan(layer_mpo=exact, noise_mpo=exact, map_mpo=heavy,
