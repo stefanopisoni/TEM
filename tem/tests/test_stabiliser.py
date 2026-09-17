@@ -80,7 +80,19 @@ chk_true("back-propagating O_L reproduces the forward strings",
 chk_true("and lands back on the initial stabiliser",
          pre == st.z_string(n), f"{pre.letters} sign {pre.sign}")
 
-low = low_weight_observable(n)
+# The paper's own low-weight string has no support below qubit 10, so on a
+# 4-qubit register it would be the identity and every check below it would
+# pass vacuously.  What panel (c) actually exercises is the *mechanism* -- a
+# low-weight observable propagated back through the circuit, with the initial
+# state re-prepared to be stabilised by the result -- so the mechanism is
+# tested here on a string that fits, and the paper's own string is checked for
+# its letters in ``fig4.validate`` at n = 100 where it belongs.
+low = st.from_sites(n, {0: "X", 2: "Y"})
+chk_true("the small low-weight probe is not vacuous", low.weight == 2,
+         f"weight {low.weight}")
+chk_true("the paper's own string is the caption's, at n = 100",
+         low_weight_observable(100).counts()
+         == {"I": 80, "X": 17, "Y": 2, "Z": 1})
 lstr, GL = st.layer_strings(circ, low, backward=True)
 U_all = np.eye(2 ** n, dtype=complex)
 for L in circ:
@@ -164,26 +176,31 @@ print(f"       (the standalone map reaches bond {Mdag.max_bond()} where the "
 
 # --- the aligned measurement ---------------------------------------------------
 print("\nthe aligned measurement (App. I), by enumerating its outcomes (n = 4)")
-bases = st.aligned_bases(OL)
-eff, dua = [], []
-for letter in bases:
-    sig = {"X": dense.X, "Y": dense.Y, "Z": dense.Z}[letter]
-    w, v = np.linalg.eigh(sig)
-    eff.append([np.outer(v[:, c], v[:, c].conj()) for c in (1, 0)])
-    dua.append([0.5 * (np.eye(2) + s * sig) for s in (+1.0, -1.0)])
+def enumerate_estimator(sp, rho, amp, label):
+    """Sum P(k) xi(k) over every outcome of the aligned product measurement."""
+    eff, dua = [], []
+    for letter in st.aligned_bases(sp):
+        sig = {"X": dense.X, "Y": dense.Y, "Z": dense.Z}[letter]
+        _w, v = np.linalg.eigh(sig)
+        eff.append([np.outer(v[:, c], v[:, c].conj()) for c in (1, 0)])
+        dua.append([0.5 * (np.eye(2) + s * sig) for s in (+1.0, -1.0)])
+    B_mat = amp * dense.pauli_matrix(sp.letters) * sp.sign
+    total, values = 0.0, set()
+    for combo in itertools.product((0, 1), repeat=n):
+        Pi = dense.kron_all([eff[q][c] for q, c in enumerate(combo)])
+        Dk = dense.kron_all([dua[q][c] for q, c in enumerate(combo)])
+        total += np.trace(rho @ Pi).real * np.trace(B_mat @ Dk).real
+        values.add(round(np.trace(B_mat @ Dk).real, 9))
+    chk(f"{label}: sum_k P(k) xi(k) == exact value 1", total, 1.0, 1e-10)
+    chk_true(f"{label}: xi takes only the two values +-gamma",
+             values == {round(amp, 9), round(-amp, 9)}, f"{sorted(values)}")
 
-B_mat = gamma * O_L
-total, values = 0.0, set()
-for combo in itertools.product((0, 1), repeat=n):
-    Pi = dense.kron_all([eff[q][c] for q, c in enumerate(combo)])
-    Dk = dense.kron_all([dua[q][c] for q, c in enumerate(combo)])
-    p = np.trace(rho_noisy @ Pi).real
-    xi = np.trace(B_mat @ Dk).real
-    total += p * xi
-    values.add(round(xi, 9))
-chk("sum_k P(k) xi(k) == exact value 1", total, 1.0, 1e-10)
-chk_true("xi takes only the two values +-gamma",
-         values == {round(gamma, 9), round(-gamma, 9)}, f"{sorted(values)}")
+
+enumerate_estimator(OL, rho_noisy, gamma, "high weight")
+# The low-weight arm measures its identity sites in an arbitrary basis (Z) and
+# starts from a non-trivial product state; neither may bias the estimator.
+gamma_low = float(np.prod(1.0 / st.noise_factors(circ, lstr)))
+enumerate_estimator(low, rho_low, gamma_low, "low weight ")
 
 # --- the shot model -------------------------------------------------------------
 print("\nthe shot model")
