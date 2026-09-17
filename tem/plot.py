@@ -219,7 +219,7 @@ def _brickwork_schematic(ax, n_show=10, layers=2):
     ax.axis("off")
 
 
-def _depth_ticks(depths, target=6):
+def _depth_ticks(depths, target=5):
     """Round depth ticks -- the paper labels every 20 layers, not every 25."""
     span = float(np.max(depths))
     step = max(1, int(round(span / target / 5.0)) * 5)
