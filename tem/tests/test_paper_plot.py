@@ -176,5 +176,42 @@ with tempfile.TemporaryDirectory() as d:
     chk("save writes a file", os.path.getsize(p_png) > 5000,
         f"{os.path.getsize(p_png)} bytes")
 
+# --- Fig. 4 ------------------------------------------------------------------
+print("\nfig4: the stabiliser figure, from a short run")
+from tem.examples import fig4 as f4
+
+cfg4 = f4.Fig4Config(n_qubits=12, depths=(0, 2, 4), chi=64, n_shots=2000)
+pts4, _circ4 = f4.run(cfg4, verbose=False)
+cols4 = f4.to_arrays(pts4)
+chk("both arms are present", set(cols4["arm"]) == {"high", "low"})
+chk("every depth carries both arms", len(pts4) == 2 * len(cfg4.depths))
+chk("the mitigated arm matches its closed form",
+    np.abs(cols4["gamma_tn"] / cols4["gamma_exact"] - 1).max() < 1e-9,
+    f"{np.abs(cols4['gamma_tn'] / cols4['gamma_exact'] - 1).max():.1e}")
+chk("the overhead ratio is the amplification",
+    np.abs(cols4["overhead"] / cols4["gamma_tn"] - 1).max() < 1e-12)
+chk("noisy value is 1 / gamma",
+    np.abs(cols4["noisy_mean"] * cols4["gamma_exact"] - 1).max() < 1e-12)
+
+f4fig = plot.fig4(cols4)
+chk("four panels", len(f4fig.axes) == 4)
+labels = [t.get_text() for t in f4fig.axes[1].get_legend().get_texts()]
+chk("panel b legend reads ZNE, TEM, noisy, exact",
+    labels == ["ZNE", "TEM", "noisy", "exact"], str(labels))
+chk("panel d is logarithmic in the overhead",
+    f4fig.axes[3].get_yscale() == "log")
+chk("the schematic has no axes", not f4fig.axes[0].axison)
+plt.close(f4fig)
+
+with tempfile.TemporaryDirectory() as d:
+    p4 = os.path.join(d, "f4.npz")
+    f4.save(pts4, cfg4, p4)
+    loaded4 = f4.load(p4)
+    fig_l = plot.fig4(loaded4)
+    chk("figure draws from a cached npz", len(fig_l.axes) == 4)
+    plt.close(fig_l)
+    chk("table has a row per point",
+        len(plot.fig4_table(loaded4).splitlines()) == len(pts4) + 1)
+
 print("\n" + ("ALL PASS" if FAIL == 0 else f"{FAIL} FAILURES"))
 raise SystemExit(1 if FAIL else 0)

@@ -219,6 +219,13 @@ def _brickwork_schematic(ax, n_show=10, layers=2):
     ax.axis("off")
 
 
+def _depth_ticks(depths, target=6):
+    """Round depth ticks -- the paper labels every 20 layers, not every 25."""
+    span = float(np.max(depths))
+    step = max(1, int(round(span / target / 5.0)) * 5)
+    return np.arange(0, span + step / 2, step)
+
+
 def fig4(cols, title=None, figsize=(15.5, 3.6), n_show=10):
     """Draw Fig. 4a-d from a :mod:`tem.examples.fig4` record.
 
@@ -257,6 +264,7 @@ def fig4(cols, title=None, figsize=(15.5, 3.6), n_show=10):
                            color="black", lw=1.4, label="exact", zorder=5)
         ax.set_ylim(0.0, 2.0)
         ax.set_xlim(L.min() - 2, L.max() + 2)
+        ax.set_xticks(_depth_ticks(L))
         ax.set_xlabel("Circuit depth")
         ax.set_ylabel(ylabel)
         ax.set_title(letter, loc="left", fontweight="bold")
@@ -281,6 +289,7 @@ def fig4(cols, title=None, figsize=(15.5, 3.6), n_show=10):
     axd.plot(arms["low"]["depth"], arms["low"]["overhead"], "^", color=GREEN,
              ms=5, mfc="none", mew=1.4, label="TEM (c)", zorder=3)
     axd.set_yscale("log")
+    axd.set_xticks(_depth_ticks(np.asarray(c["depth"], float)))
     axd.set_xlabel("Circuit depth")
     axd.set_ylabel(r"$\Delta \bar O_{\rm n.m.} / \Delta \bar O_{\rm noisy}$")
     axd.set_title("d", loc="left", fontweight="bold")
