@@ -258,8 +258,13 @@ def fig4(cols, title=None, figsize=(15.5, 3.6), n_show=10):
                             yerr=np.asarray(c["tem_sd"])[order], fmt="-",
                             color=GREEN, lw=1.8, marker="o", ms=4, capsize=2,
                             label="TEM", zorder=4)
-        h_noisy, = ax.plot(L, np.asarray(c["noisy"])[order], "-", color=PINK,
-                           lw=1.8, marker="^", ms=4, label="noisy", zorder=2)
+        # The unmitigated arm's shot noise is sqrt(1 - <O>^2 / S) ~ 0.002 and
+        # sits inside its own marker; it is drawn anyway so that no series in
+        # the panel is silently presented as exact.
+        h_noisy = ax.errorbar(L, np.asarray(c["noisy"])[order],
+                              yerr=np.asarray(c["noisy_sd"])[order], fmt="-",
+                              color=PINK, lw=1.8, marker="^", ms=4, capsize=2,
+                              label="noisy", zorder=2)
         h_exact, = ax.plot(L, np.asarray(c["exact"])[order], "--",
                            color="black", lw=1.4, label="exact", zorder=5)
         ax.set_ylim(0.0, 2.0)
