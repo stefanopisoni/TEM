@@ -410,17 +410,43 @@ def inverse_channel_mpos(circuit: Circuit, plan, rep=PTM) -> dict:
     return out
 
 
+def _lrp(mps, n):
+    from .estimator import mps_to_lrp_arrays
+    return mps_to_lrp_arrays(mps, n)
+
+
 def pauli_coefficient(mps, letters, rep=PTM) -> float:
     """The coefficient of one Pauli string in a phys-4 MPS.
 
-    In PTM a Pauli string *is* a basis vector, so this is the plain overlap
-    with its indicator product state -- no factor of 2^n anywhere, which
-    matters at the n = 100 of this experiment.
+    In PTM a Pauli string *is* a basis vector, so this is the overlap with its
+    indicator product state -- no factor of 2^n anywhere, which matters at the
+    n = 100 of this experiment.
+
+    Contracted as an explicit left-to-right chain rather than handed to
+    quimb's ``^ all``.  With every bond equal to 1 the path optimiser sees a
+    free contraction and happily fuses tens of tensors at once, which at
+    n = 100 overruns numpy's 64-dimension limit -- and does so depending on
+    the search, so it fails on one machine and not another.  The chain is
+    O(n D^2), deterministic, and has no path to get wrong.
     """
-    n = len(letters)
-    probe = rep.observable([(1.0, letters)], n)
-    val = (probe.H | mps) ^ all
-    return float(np.real(complex(val)))
+    arrays = _lrp(mps, len(letters))
+    acc = np.ones((1, 1), dtype=arrays[0].dtype)
+    for q, c in enumerate(letters):
+        acc = acc @ arrays[q][:, :, _IDX[c]]
+    return float(np.real(acc.reshape(-1)[0]))
+
+
+def mps_norm(mps, n) -> float:
+    """|| . ||_2 of a phys-4 MPS, by an explicit transfer sweep.
+
+    Same reason as :func:`pauli_coefficient`: a deterministic O(n D^3) sweep
+    instead of a contraction whose path is searched for.
+    """
+    arrays = _lrp(mps, n)
+    env = np.ones((1, 1), dtype=arrays[0].dtype)
+    for A in arrays:
+        env = np.einsum("ab,arp,bsp->rs", env, A, A.conj(), optimize=True)
+    return float(np.sqrt(abs(env.reshape(-1)[0])))
 
 
 @dataclass(frozen=True)
@@ -453,7 +479,7 @@ def tem_amplification(circuit: Circuit, obs_string: SignedPauli, plan,
     B = _map.apply_to_observable(A, circuit, plan, rep,
                                  noise_inverse=noise_inverse)
     coeff = pauli_coefficient(B, obs_string.letters, rep) * obs_string.sign
-    norm = float(np.real(B.norm()))
+    norm = mps_norm(B, n)
     residual = float(np.sqrt(max(norm ** 2 - coeff ** 2, 0.0)) / abs(coeff))
     return TemArm(coeff, residual, int(B.max_bond()), time.perf_counter() - t0)
 

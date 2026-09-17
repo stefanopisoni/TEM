@@ -352,6 +352,56 @@ def validate(n_probe=100, depth_probe=20, rep=PTM):
     return 0 if ok else 1
 
 
+def map_bond_study(n=8, depth=8, chi=256, rep=PTM, verbose=True):
+    """Build M^dag standalone (App. M) beside the observable route, layer by layer.
+
+    Appendix M builds the mitigation map as an MPO independently of the
+    observable and compresses it to chi_max; that is the step the paper spends
+    63 hours and 100 GB on at n = 100, L = 100, chi = 700.  The observable
+    route computes M^dag(A) instead, and for a Clifford circuit that object is
+    a single Pauli string.  This puts the two side by side at a size where the
+    standalone map is still affordable, and checks they agree while they do.
+
+    Returns one row per depth: the bond each object reached, and the
+    amplification each route reports against the closed form.
+    """
+    from tem.map import MitigationMap
+
+    cfg = Fig4Config(n_qubits=n, depths=(depth,), chi=chi)
+    circuit, _e, _o = cfg.build()
+    plan = clifford_plan(chi)
+    noise_inverse = st.inverse_channel_mpos(circuit, plan, rep)
+    fwd, _ = st.layer_strings(circuit, st.z_string(n))
+    mmap = MitigationMap(circuit, plan, rep)
+    tables, rows = {}, []
+    if verbose:
+        print(f"  standalone M^dag vs the observable route, n = {n}, "
+              f"chi = {chi}\n")
+        print(f"  {'L':>3} {'map bond':>9} {'B bond':>7} {'gamma map':>12} "
+              f"{'gamma obs':>12} {'gamma exact':>12} {'map rel':>9} "
+              f"{'obs rel':>9} {'map s':>7}")
+    for l in range(1, depth + 1):
+        t0 = time.perf_counter()
+        mmap.extend_to(l)
+        t_map = time.perf_counter() - t0
+        measured = fwd[l - 1]
+        B = mmap.observable(measured.as_observable().as_mps(n, rep))
+        g_map = st.pauli_coefficient(B, measured.letters, rep) * measured.sign
+        arm = st.tem_amplification(circuit[:l], measured, plan, rep,
+                                   noise_inverse=noise_inverse)
+        f = st.noise_factors(circuit[:l], fwd[:l], tables)
+        g_exact = float(np.prod(1.0 / f))
+        rows.append((l, int(mmap.max_bond), int(arm.max_bond), g_map,
+                     arm.gamma, g_exact, t_map))
+        if verbose:
+            print(f"  {l:>3} {int(mmap.max_bond):>9} {int(arm.max_bond):>7} "
+                  f"{g_map:>12.8f} {arm.gamma:>12.8f} {g_exact:>12.8f} "
+                  f"{abs(g_map / g_exact - 1):>9.1e} "
+                  f"{abs(arm.gamma / g_exact - 1):>9.1e} {t_map:>7.1f}",
+                  flush=True)
+    return rows
+
+
 # --- command line ------------------------------------------------------------
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -369,6 +419,12 @@ def main(argv=None):
                     help="keep the drawn rates instead of matching "
                          "gamma_bar - 1 = 9.1e-4")
     ap.add_argument("--stem", default="fig4_paper")
+    ap.add_argument("--map-bond-study", action="store_true",
+                    help="build M^dag standalone (App. M) beside the "
+                         "observable route, at a size where both are cheap")
+    ap.add_argument("--map-n", type=int, default=8)
+    ap.add_argument("--map-depth", type=int, default=8)
+    ap.add_argument("--map-chi", type=int, default=256)
     a = ap.parse_args(argv)
 
     if a.validate:
@@ -378,6 +434,11 @@ def main(argv=None):
             return rc
         if rc:
             return rc
+
+    if a.map_bond_study:
+        map_bond_study(a.map_n, a.map_depth, a.map_chi)
+        if not (a.run or a.replot):
+            return 0
 
     if a.replot:
         from tem import plot
