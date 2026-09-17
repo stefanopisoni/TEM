@@ -25,6 +25,7 @@ from tem import diagnostics as diag
 from tem import plot, reference, sweep
 from tem.basis import BLAS_NAME, PTM
 from tem.paper import PAPER
+from tem.povm import PauliFrame
 
 
 def validate(steps=2, small_n=4, small_chi=256):
@@ -107,7 +108,21 @@ def validate(steps=2, small_n=4, small_chi=256):
     return 0 if ok else 1
 
 
-def run(steps=None, stem="fig3_paper", tune_frame=False, b3_runs=200):
+def parse_steps(spec):
+    """``"4,8,12"`` or ``"1:20"`` or ``"every"`` -> a tuple of step indices."""
+    if spec in (None, "", "paper"):
+        return None                      # PaperConfig.measure_steps
+    if spec == "every":
+        return "every"
+    if ":" in spec:
+        lo, hi = (int(x) for x in spec.split(":"))
+        return tuple(range(lo, hi + 1))
+    return tuple(int(x) for x in spec.split(","))
+
+
+def run(steps=None, stem="fig3_paper", tune_frame=False, b3_runs=200,
+        protocol="conditional", measure_steps=None, q_configs=None,
+        shots_per_config=None, frame=None, chi=None, seed=100):
     if not np.issubdtype(PTM.dtype, np.floating):
         raise RuntimeError(
             "The full randomized-SVD run requires real float64 PTMs. "
@@ -116,17 +131,35 @@ def run(steps=None, stem="fig3_paper", tune_frame=False, b3_runs=200):
             "or run on Linux/OpenBLAS."
         )
     steps = steps or PAPER.n_trotter
+    chi = chi or PAPER.tem_max_bond
+    q_configs = q_configs or PAPER.q_configs
+    shots_per_config = shots_per_config or PAPER.shots_per_config
+    povm = (PAPER.povm_frame() if frame is None
+            else PauliFrame(tuple(float(x) for x in frame)))
+
+    # The paper measures six of twenty steps.  "every" is the exhaustive
+    # sweep, which costs ~3.3x more for points the figure does not show.
+    if measure_steps == "every":
+        ms = None
+    elif measure_steps is None:
+        ms = tuple(t for t in PAPER.measure_steps if t <= steps)
+    else:
+        ms = tuple(measure_steps)
+
     circ = PAPER.circuit(n_trotter=steps)
-    plan = PAPER.compression()
+    plan = PAPER.compression(chi=chi)
     print(f"PTM dtype: {PTM.dtype.name}; BLAS: {BLAS_NAME}")
     print(f"circuit: {circ}\ncompression (Appendix P):\n{plan.summary()}")
-    print(f"frame: {PAPER.povm_frame()}   shots: {PAPER.total_shots:,}\n")
+    print(f"frame: {povm}   shots: {q_configs * shots_per_config:,} "
+          f"= {q_configs} x {shots_per_config}")
+    print(f"protocol: {protocol}   measured steps: "
+          f"{list(ms) if ms else 'every'}\n")
 
     cfg = sweep.SweepConfig(
         circuit=circ, observable=PAPER.observable(), plan=plan, rep=PTM,
-        frame=PAPER.povm_frame(), tune_frame=tune_frame,
-        paper_shots=PAPER.total_shots, b3_q=PAPER.q_configs,
-        b3_m=PAPER.shots_per_config, b3_runs=b3_runs)
+        frame=povm, tune_frame=tune_frame, measure_steps=ms,
+        paper_shots=q_configs * shots_per_config, b3_q=q_configs,
+        b3_m=shots_per_config, b3_runs=b3_runs, b3_mode=protocol, seed=seed)
 
     # Checkpoint after every step: a 20-step run at chi = 400 is too long to
     # lose to a crash, and each step is independently useful.
@@ -134,13 +167,13 @@ def run(steps=None, stem="fig3_paper", tune_frame=False, b3_runs=200):
 
     def checkpoint(p):
         done.append(p)
-        sweep.save(done, stem + ".partial.npz")
+        sweep.save(done, stem + ".partial.npz", cfg)
 
     t0 = time.perf_counter()
     pts = sweep.trotter_sweep(cfg, on_point=checkpoint)
     print(f"\ntotal {time.perf_counter() - t0:.0f}s")
     print("\n" + plot.table(pts))
-    sweep.save(pts, stem + ".npz")
+    sweep.save(pts, stem + ".npz", cfg)
     plot.save(pts, stem + ".pdf",
               gamma_pec_per_step=PAPER.gamma_pec_per_step(),
               title=(f"TFIM Trotter, n = {PAPER.n_qubits}, "
@@ -173,6 +206,22 @@ def main():
     ap.add_argument("--stem", default="fig3_paper")
     ap.add_argument("--tune-frame", action="store_true")
     ap.add_argument("--b3-runs", type=int, default=200)
+    ap.add_argument("--protocol", default="conditional",
+                    choices=("conditional", "fixed-basis", "per-shot"),
+                    help="conditional: contract each drawn configuration "
+                         "exactly. fixed-basis / per-shot: execute Q x M real "
+                         "shots, differing in what is held fixed within a "
+                         "configuration")
+    ap.add_argument("--measure-steps", default=None,
+                    help="'4,8,12', '1:20', 'every', or omit for the paper's")
+    ap.add_argument("--q", type=int, default=None,
+                    help="basis configurations (paper: 300)")
+    ap.add_argument("--shots-per-config", type=int, default=None,
+                    help="shots inside each configuration (paper: 10000)")
+    ap.add_argument("--frame", default=None,
+                    help="'px,py,pz'; omit for the paper's biased frame")
+    ap.add_argument("--chi", type=int, default=None)
+    ap.add_argument("--seed", type=int, default=100)
     ap.add_argument("--validate-chi", type=int, default=256,
                     help="chi for --validate's small-n sweep")
     a = ap.parse_args()
@@ -180,7 +229,11 @@ def main():
         return validate(small_chi=a.validate_chi)
     if a.replot:
         return replot(a.replot, a.stem if a.stem != "fig3_paper" else None)
-    return run(a.steps, a.stem, a.tune_frame, a.b3_runs)
+    frame = ([float(x) for x in a.frame.split(",")] if a.frame else None)
+    return run(a.steps, a.stem, a.tune_frame, a.b3_runs,
+               protocol=a.protocol, measure_steps=parse_steps(a.measure_steps),
+               q_configs=a.q, shots_per_config=a.shots_per_config,
+               frame=frame, chi=a.chi, seed=a.seed)
 
 
 if __name__ == "__main__":

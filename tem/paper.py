@@ -301,9 +301,13 @@ class PaperConfig:
     def povm_frame(self) -> PauliFrame:
         return PauliFrame(self.frame)
 
-    def compression(self) -> CompressionPlan:
-        """Appendix P: randomized SVD, cutoff 0, layer MPOs at their exact bond."""
-        return paper_appendix_p(self.tem_max_bond,
+    def compression(self, chi=None) -> CompressionPlan:
+        """Appendix P: randomized SVD, cutoff 0, layer MPOs at their exact bond.
+
+        ``chi`` overrides the map cap for a convergence study without
+        rewriting the rest of the published configuration.
+        """
+        return paper_appendix_p(chi or self.tem_max_bond,
                                 exact_bond=self.exact_layer_bond,
                                 state_chi=self.state_max_bond)
 

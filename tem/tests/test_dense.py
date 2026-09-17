@@ -258,5 +258,47 @@ chk("sum_cfg P(cfg) == 1", [tot_p], [1.0])
 chk("sum_cfg P(cfg) E[xi|cfg] == E[xi]", [tot1], [r1])
 chk("sum_cfg P(cfg) E[xi^2|cfg] == E[xi^2]", [tot2], [r2], 1e-8)
 
+# --- the paper's two Q x M readings ----------------------------------------
+print("\nb3: both grouped protocols estimate the same quantity")
+QQ, MM = 60, 400
+for protocol in b3.PROTOCOLS:
+    g = b3.grouped_measurement(noisy_pkg, A_pkg, B_pkg, N, frame, QQ, MM,
+                               np.random.default_rng(4242), PTM,
+                               protocol=protocol)
+    z = abs(g.tem_mean - r1) / max(g.tem_error, 1e-300)
+    flag(f"{protocol}: mean within 4 of its own error bar", z < 4.0,
+         f"mean {g.tem_mean:+.5f} vs exact {r1:+.5f}, z = {z:.2f}")
+    flag(f"{protocol}: raw arm likewise",
+         abs(g.raw_mean - D.expect(A_dense, noisy_dense).real)
+         / max(g.raw_error, 1e-300) < 4.0)
+
+# The structural difference: at equal Q, fixed-basis sees Q basis strings while
+# per-shot sees Q*M of them, so it reaches x/y weights the other never does.
+g_fix = b3.grouped_measurement(noisy_pkg, A_pkg, B_pkg, N, frame, QQ, MM,
+                               np.random.default_rng(1), PTM,
+                               protocol="fixed-basis")
+g_per = b3.grouped_measurement(noisy_pkg, A_pkg, B_pkg, N, frame, QQ, MM,
+                               np.random.default_rng(1), PTM,
+                               protocol="per-shot")
+flag("per-shot reaches a higher x/y weight than fixed-basis",
+     g_per.k_visible > g_fix.k_visible,
+     f"k_visible: per-shot {g_per.k_visible}, fixed-basis {g_fix.k_visible}")
+flag("fixed-basis draws exactly Q basis strings",
+     int(np.sum(g_fix.xy_hist)) == QQ, f"{int(np.sum(g_fix.xy_hist))}")
+flag("per-shot draws Q*M basis strings",
+     int(np.sum(g_per.xy_hist)) == QQ * MM, f"{int(np.sum(g_per.xy_hist))}")
+
+print("\nb3: the unmitigated arm is binomial, not a shadow")
+# For iid data Eq. (B.3) double-counts: within and between each contribute
+# var/(QM), so it is sqrt(2) times the flat iid error.  That factor is the
+# whole difference between this arm and a naive sqrt(Var/S).
+parity, Qz, Mz = 0.5, 400, 20_000
+_m, e_b3 = b3.z_basis_error(parity, Qz, Mz, np.random.default_rng(7))
+e_iid = np.sqrt((1.0 - parity ** 2) / (Qz * Mz))
+chk("z_basis_error == sqrt(2) x iid", [e_b3 / e_iid], [np.sqrt(2.0)], 0.05)
+flag("z-basis error is far below the IC shadow's raw error",
+     e_b3 < float(np.sqrt(max(r2 - r1 ** 2, 0.0) / (Qz * Mz))),
+     f"{e_b3:.3e} vs IC {np.sqrt(max(r2 - r1**2, 0.0) / (Qz*Mz)):.3e}")
+
 print("\n" + ("ALL PASS" if FAIL == 0 else f"{FAIL} FAILURES"))
 raise SystemExit(1 if FAIL else 0)

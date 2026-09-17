@@ -66,8 +66,17 @@ def fig3(data, config=None, gamma_pec_per_step=None, title=None, figsize=(8.4, 8
     axb.plot(t, c["ideal"], "-", color=INK, lw=5.0, alpha=0.30,
              solid_capstyle="round", label="exact (noiseless)", zorder=2)
     axb.plot(t, c["ideal"], "o", color=INK, ms=5, zorder=2)
-    axb.plot(t, c["noisy"], "--", color=ORANGE, lw=2.0, marker="s", ms=6,
-             mec="white", mew=1.0, label="unmitigated", zorder=3)
+    # The unmitigated arm is read straight off the computational basis, so its
+    # bar is binomial -- much smaller than the IC-shadow raw arm's, and the
+    # honest thing to draw beside the mitigated one.
+    noisy_err = c.get("err_noisy_z")
+    if noisy_err is not None and np.any(np.isfinite(noisy_err)):
+        axb.errorbar(t, c["noisy"], yerr=noisy_err, fmt="s--", color=ORANGE,
+                     lw=2.0, ms=6, mec="white", mew=1.0, capsize=3,
+                     label="unmitigated (Z-basis shots)", zorder=3)
+    else:
+        axb.plot(t, c["noisy"], "--", color=ORANGE, lw=2.0, marker="s", ms=6,
+                 mec="white", mew=1.0, label="unmitigated", zorder=3)
     axb.errorbar(t, c["tem"], yerr=c["err_tem_b3"], fmt="^-", color=BLUE,
                  lw=1.8, ms=8, mec="white", mew=1.0, capsize=3,
                  label="TEM (Eq. B.3 error bars)", zorder=4)

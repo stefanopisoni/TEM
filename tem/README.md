@@ -119,11 +119,46 @@ mistaken for a physical one when the figure is read months later.
 
 ```bash
 python3 -m tem.examples.reproduce_fig3 --validate      # cheap checks
-python3 -m tem.examples.reproduce_fig3 --run           # the full 20-step run
+python3 -m tem.examples.reproduce_fig3 --run           # the paper's 6 points
 python3 -m tem.examples.reproduce_fig3 --replot x.npz  # restyle, no physics
 ```
 
-The full run checkpoints to `*.partial.npz` after every step.
+The full run checkpoints to `*.partial.npz` after every step, and every saved
+file carries a `provenance_json` column — commit, dtype, BLAS, frame, protocol,
+Q, M, compression — so a cached sweep can still be identified months later.
+
+**The measurement protocol.** The paper fixes Q = 300 configurations of
+M = 10^4 shots but never says what is held fixed *inside* a configuration, and
+the two readings are different experiments:
+
+| `--protocol` | what a configuration is | distinct basis strings seen |
+|---|---|---|
+| `conditional` | each drawn configuration contracted exactly, no sampling | Q, contracted not sampled |
+| `fixed-basis` | one basis string, held for all M shots | Q |
+| `per-shot` | every qubit's basis redrawn per shot; groups are a partition | Q·M |
+
+This matters for the reason Eq. (B.3) is interesting at all: under
+`fixed-basis` only Q basis strings are ever drawn, so the x/y-weight tail that
+carries the variance is sampled 300 times, not 3×10⁶. The exact contracted
+moments are computed at every measured step whatever the protocol, so one run
+yields both what Eq. (B.3) reports and what the variance actually is.
+
+```bash
+python3 -m tem.examples.reproduce_fig3 --run --steps 20 --measure-steps 1:20 \
+        --protocol per-shot --stem fig3_per_shot
+```
+
+`--measure-steps` takes `4,8,12`, `1:20` or `every`; omitting it uses the
+paper's six points, which is ~3.3× less work than measuring all twenty.
+`--frame px,py,pz`, `--q`, `--shots-per-config` and `--chi` override the rest
+of the published configuration for convergence studies.
+
+On the cluster, `tem/examples/submit_fig3.slurm` runs the dense checks, then
+`--validate`, then the run, then an integrity pass over the saved columns:
+
+```bash
+TEM_FIG3_PROTOCOL=per-shot sbatch tem/examples/submit_fig3.slurm
+```
 
 ### Fig. 4: the stabiliser circuit
 

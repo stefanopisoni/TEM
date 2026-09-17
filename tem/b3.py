@@ -53,11 +53,21 @@ class GroupedEstimate:
     tem_error: float
     n_configs: int
     shots_per_config: int
+    protocol: str = "fixed-basis"
+    xy_hist: object = None          # counts of x/y letters per drawn basis
 
     @property
     def overhead(self):
         return (self.tem_error / self.raw_error
                 if self.raw_error > 0.0 else np.nan)
+
+    @property
+    def k_visible(self):
+        """Largest x/y weight any drawn basis reached -- the tail Q can see."""
+        if self.xy_hist is None:
+            return None
+        nz = np.nonzero(np.asarray(self.xy_hist))[0]
+        return int(nz[-1]) if nz.size else 0
 
 
 def error_from_samples(groups):
@@ -89,10 +99,90 @@ def error_from_summaries(group_means, within_sse, shots_per_config):
     return mean, float(error)
 
 
+PROTOCOLS = ("fixed-basis", "per-shot")
+
+
 def grouped_measurement(state, raw_observable, tem_observable, n, frame,
                         q_configs, shots_per_config, rng, rep=PTM,
-                        budget=_est.DEFAULT_BUDGET):
-    """Execute the paper's actual ``Q`` fixed-basis x ``M`` shots protocol.
+                        budget=_est.DEFAULT_BUDGET, protocol="fixed-basis"):
+    """Execute the paper's ``Q`` configurations x ``M`` shots protocol.
+
+    The paper says Q measurement *configurations* of M shots each but does not
+    say what is held fixed inside a configuration, and the two readings are not
+    the same experiment:
+
+    ``fixed-basis``
+        One basis string per configuration, held for all M of its shots.  The
+        literal reading of "configuration", and the one under which Eq. (B.3)'s
+        between-group term measures basis-to-basis scatter.
+    ``per-shot``
+        Every qubit's basis redrawn independently for every shot, the Q groups
+        being only a bookkeeping partition.  This is ordinary classical-shadow
+        sampling, and it reaches far more distinct bases for the same Q.
+
+    Which one the paper means matters for exactly the reason Eq. (B.3) is
+    interesting: under ``fixed-basis`` only Q basis strings are ever seen, so
+    the x/y-weight tail that carries the variance is sampled Q times, not QM.
+    """
+    if protocol not in PROTOCOLS:
+        raise ValueError(f"protocol must be one of {PROTOCOLS}, got {protocol!r}")
+    if protocol == "per-shot":
+        return _grouped_per_shot(state, raw_observable, tem_observable, n,
+                                 frame, q_configs, shots_per_config, rng,
+                                 rep, budget)
+    return _grouped_fixed_basis(state, raw_observable, tem_observable, n,
+                                frame, q_configs, shots_per_config, rng,
+                                rep, budget)
+
+
+def _xy_histogram(configs, n):
+    """Counts of how many sites carry an x or y basis, per drawn string."""
+    configs = np.asarray(configs, dtype=np.int64).reshape(-1, n)
+    return np.bincount(np.count_nonzero(configs != 2, axis=1), minlength=n + 1)
+
+
+def _grouped_per_shot(state, raw_observable, tem_observable, n, frame,
+                      q_configs, shots_per_config, rng, rep, budget):
+    """Redraw every qubit's basis independently for every shot.
+
+    No conditioning is needed: a PauliFrame effect already carries its p_a, so
+    drawing an outcome from all 2x3 effects *is* drawing the basis from
+    (p_x, p_y, p_z) and then its sign.  The Q groups are a partition of the
+    same QM shots, which is what Eq. (B.3) averages over.
+    """
+    if not isinstance(frame, PauliFrame):
+        raise TypeError("grouped measurement requires a PauliFrame")
+    Q, M = int(q_configs), int(shots_per_config)
+    if Q < 1 or M < 1:
+        raise ValueError("q_configs and shots_per_config must be at least 1")
+
+    A_pi, right = _est.build_sampler(state, n, frame, rep)
+    k_raw = _est.build_xi_kernel(raw_observable, n, frame, rep)
+    k_tem = _est.build_xi_kernel(tem_observable, n, frame, rep)
+
+    raw_means, tem_means = np.empty(Q), np.empty(Q)
+    raw_within, tem_within = np.empty(Q), np.empty(Q)
+    xy_hist = np.zeros(n + 1, dtype=np.int64)
+    for q in range(Q):
+        outcomes = _est.sample_outcomes(A_pi, right, n, M, rng, budget=budget)
+        # outcome row 2a + s carries basis a, so the basis is the row halved
+        xy_hist += _xy_histogram(np.asarray(outcomes) // N_SIGNS, n)
+        raw = _est.eval_xi(k_raw, outcomes, budget=budget)
+        tem = _est.eval_xi(k_tem, outcomes, budget=budget)
+        raw_means[q], tem_means[q] = raw.mean(), tem.mean()
+        raw_within[q] = np.square(raw - raw_means[q]).sum()
+        tem_within[q] = np.square(tem - tem_means[q]).sum()
+
+    raw_mean, raw_error = error_from_summaries(raw_means, raw_within, M)
+    tem_mean, tem_error = error_from_summaries(tem_means, tem_within, M)
+    return GroupedEstimate(raw_mean, raw_error, tem_mean, tem_error, Q, M,
+                           protocol="per-shot", xy_hist=xy_hist)
+
+
+def _grouped_fixed_basis(state, raw_observable, tem_observable, n, frame,
+                         q_configs, shots_per_config, rng, rep=PTM,
+                         budget=_est.DEFAULT_BUDGET):
+    """One basis string per configuration, held fixed for its ``M`` shots.
 
     A basis string is drawn once per configuration and held fixed for its
     ``M`` shots.  The same physical outcomes are scored against the raw
@@ -132,7 +222,28 @@ def grouped_measurement(state, raw_observable, tem_observable, n, frame,
 
     raw_mean, raw_error = error_from_summaries(raw_means, raw_within, M)
     tem_mean, tem_error = error_from_summaries(tem_means, tem_within, M)
-    return GroupedEstimate(raw_mean, raw_error, tem_mean, tem_error, Q, M)
+    return GroupedEstimate(raw_mean, raw_error, tem_mean, tem_error, Q, M,
+                           protocol="fixed-basis",
+                           xy_hist=_xy_histogram(configs, n))
+
+
+def z_basis_error(parity, q_configs, shots_per_config, rng):
+    """Eq. (B.3) error of the *unmitigated* arm, measured directly in Z.
+
+    The unmitigated curve in Fig. 3 is not a shadow estimate: <Z^{(x)n}> is
+    read straight off the computational basis, so a shot is a +/-1 parity with
+    P(+) = (1 + <Z>)/2 and the only randomness is binomial.  Scoring that with
+    the same Q x M allocation is what makes the two error bars comparable.
+
+    This is a much smaller number than the informationally-complete raw arm's
+    error, and conflating the two overstates what mitigation costs.
+    """
+    p_plus = float(np.clip((1.0 + float(parity)) / 2.0, 0.0, 1.0))
+    Q, M = int(q_configs), int(shots_per_config)
+    counts = rng.binomial(M, p_plus, size=Q)
+    group_means = 2.0 * counts / M - 1.0
+    within = M * (1.0 - group_means ** 2)
+    return error_from_summaries(group_means, within, M)
 
 
 def conditional_moments(A_pi, BT_dual, cfg):

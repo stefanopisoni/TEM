@@ -25,6 +25,8 @@ the variance.  A sweep that computed only one of them could not show this.
 
 from __future__ import annotations
 
+import json
+import os
 import time
 from dataclasses import dataclass, field, asdict
 from typing import List, Optional, Tuple
@@ -35,9 +37,17 @@ from . import b3 as _b3
 from . import diagnostics as diag
 from . import estimator as est
 from . import map as _map
-from .basis import PTM
+from .basis import BLAS_NAME, PTM
 from .compress import CompressionPlan, legacy_core
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 from .povm import PAPER_FRAME, Frame, PauliFrame
+
+#: b3_mode values that execute the paper's protocol with real shots, mapped to
+#: the tem.b3 protocol they select.  "sampled" is kept as an alias for the
+#: fixed-basis reading, which is what it meant when it was the only one.
+_SAMPLED_MODES = {"fixed-basis": "fixed-basis", "per-shot": "per-shot",
+                  "sampled": "fixed-basis"}
 
 
 @dataclass
@@ -58,7 +68,10 @@ class SweepConfig:
     b3_runs: int = 200
     b3_q: int = 300
     b3_m: int = 10_000
-    b3_mode: str = "conditional"          # or "sampled" for actual Q x M shots
+    # "conditional" contracts each drawn configuration exactly; "fixed-basis"
+    # and "per-shot" execute the paper's Q x M protocol with real shots, and
+    # differ in what is held fixed inside a configuration (see tem.b3).
+    b3_mode: str = "conditional"
     seed: int = 100
 
     @property
@@ -104,6 +117,8 @@ class SweepPoint:
     overhead_b3: float
     overhead_b3_lo: float
     overhead_b3_hi: float
+    err_noisy_z: float = np.nan        # unmitigated arm, direct Z-basis shots
+    k_visible_b3: Optional[int] = None  # largest x/y weight the Q draws reached
     frame_p: Optional[float] = None
     seconds: float = 0.0
     checks: diag.Checks = field(default_factory=diag.Checks)
@@ -198,6 +213,7 @@ def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
 
         # the paper's protocol, on the same frame and the same B
         probs = frame.probs if isinstance(frame, PauliFrame) else PAPER_FRAME
+        k_visible = None
         if cfg.b3_mode == "conditional":
             b3r = _b3.study_overhead(A_pi, k_raw, k_tem, n, probs,
                                      Q=cfg.b3_q, M=cfg.b3_m,
@@ -207,16 +223,26 @@ def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
             overhead_b3 = float(np.median(b3r["overhead"]))
             lo_hi = np.percentile(b3r["overhead"], [5, 95])
             e_tem_reported = e_tem
-        elif cfg.b3_mode == "sampled":
+        elif cfg.b3_mode in _SAMPLED_MODES:
             grouped = _b3.grouped_measurement(
                 noisy_state, A, B, n, frame, cfg.b3_q, cfg.b3_m,
-                np.random.default_rng(cfg.seed + t), rep)
+                np.random.default_rng(cfg.seed + t), rep,
+                protocol=_SAMPLED_MODES[cfg.b3_mode])
             err_raw_b3, err_tem_b3 = grouped.raw_error, grouped.tem_error
             overhead_b3 = grouped.overhead
             lo_hi = (overhead_b3, overhead_b3)
             e_tem_reported = grouped.tem_mean
+            k_visible = grouped.k_visible
         else:
-            raise ValueError("b3_mode must be 'conditional' or 'sampled'")
+            raise ValueError(
+                f"b3_mode must be 'conditional' or one of "
+                f"{tuple(_SAMPLED_MODES)}, got {cfg.b3_mode!r}")
+
+        # The unmitigated arm is read straight off the computational basis, so
+        # its error is binomial, not the informationally-complete shadow's.
+        err_noisy_z = _b3.z_basis_error(
+            e_noisy, cfg.b3_q, cfg.b3_m,
+            np.random.default_rng(cfg.seed + 7919 + t))[1]
 
         checks = diag.merge(
             diag.check_trace(trace, chi=chi),
@@ -236,6 +262,7 @@ def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
             err_tem_b3=err_tem_b3,
             overhead_b3=overhead_b3,
             overhead_b3_lo=float(lo_hi[0]), overhead_b3_hi=float(lo_hi[1]),
+            err_noisy_z=err_noisy_z, k_visible_b3=k_visible,
             frame_p=probs[0] if isinstance(frame, PauliFrame) else None,
             seconds=time.perf_counter() - t0,
             checks=checks, weight=report)
@@ -253,7 +280,8 @@ def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
 _SCALARS = ("t", "ideal", "noisy", "tem", "tem_exact", "trace", "bond_b", "bond_m",
             "err_raw_exact", "err_tem_exact", "overhead_exact",
             "err_raw_b3", "err_tem_b3", "overhead_b3",
-            "overhead_b3_lo", "overhead_b3_hi", "frame_p", "seconds")
+            "overhead_b3_lo", "overhead_b3_hi", "err_noisy_z", "k_visible_b3",
+            "frame_p", "seconds")
 
 
 def to_arrays(points) -> dict:
@@ -274,9 +302,72 @@ def to_arrays(points) -> dict:
     return out
 
 
-def save(points, path):
-    """Cache a sweep so its figure can be restyled without re-running it."""
-    np.savez(path, **to_arrays(points))
+def provenance(cfg: Optional[SweepConfig] = None) -> dict:
+    """What it takes to say which run produced a file, months later.
+
+    A cached sweep outlives the shell that produced it, and "which commit, on
+    which BLAS, in which dtype" is exactly what one wants to know when two runs
+    disagree.  Collected here rather than in the launcher so that every saved
+    sweep carries it, however it was started.
+    """
+    import platform
+    import subprocess
+
+    def git(*args):
+        try:
+            return subprocess.run(("git", "-C", _ROOT) + args,
+                                  capture_output=True, text=True,
+                                  timeout=10).stdout.strip()
+        except Exception:
+            return ""
+
+    meta = {
+        "git_commit": git("rev-parse", "HEAD"),
+        "git_dirty": bool(git("status", "--porcelain")),
+        "blas_name": BLAS_NAME,
+        "ptm_dtype": np.dtype(PTM.dtype).name,
+        "python_version": platform.python_version(),
+        "numpy_version": np.__version__,
+        "platform": platform.platform(),
+        "hostname": platform.node(),
+        "slurm_job_id": os.environ.get("SLURM_JOB_ID", ""),
+        "slurm_cpus_per_task": os.environ.get("SLURM_CPUS_PER_TASK", ""),
+    }
+    try:
+        import quimb
+        meta["quimb_version"] = quimb.__version__
+    except Exception:
+        meta["quimb_version"] = ""
+    if cfg is not None:
+        meta.update(
+            n_qubits=cfg.circuit.n_qubits,
+            depth=cfg.circuit.depth,
+            sublayers_per_step=cfg.sublayers_per_step,
+            measure_steps=list(cfg.steps),
+            b3_mode=cfg.b3_mode,
+            b3_q=cfg.b3_q,
+            b3_m=cfg.b3_m,
+            b3_runs=cfg.b3_runs,
+            paper_shots=cfg.paper_shots,
+            tune_frame=cfg.tune_frame,
+            seed=cfg.seed,
+            frame=list(cfg.frame.probs) if isinstance(cfg.frame, PauliFrame)
+            else cfg.frame.name,
+            compression=cfg.plan.summary(),
+            representation=cfg.rep.name,
+        )
+    return meta
+
+
+def save(points, path, cfg: Optional[SweepConfig] = None):
+    """Cache a sweep so its figure can be restyled without re-running it.
+
+    ``cfg`` is optional only so that a partial checkpoint written mid-run can
+    skip it; pass it for anything meant to be read later.
+    """
+    cols = to_arrays(points)
+    cols["provenance_json"] = json.dumps(provenance(cfg), sort_keys=True)
+    np.savez(path, **cols)
     return path
 
 
