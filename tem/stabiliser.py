@@ -47,7 +47,7 @@ paper notes other bases can be added with negligible probability, since for
 Clifford noise ``N^-1(sigma_a)`` stays diagonal in the eigenbasis of
 ``sigma_a``.  Its dual on the sampled basis is ``D_+- = (I +- sigma_a) / 2``,
 which reproduces any operator supported on ``span{I, sigma_a}`` per site -- and
-``B ∝ O_L`` is.  So the estimator is exactly ``xi = gamma * (+-1)``, with the
+B, being proportional to ``O_L``, is.  So the estimator is exactly ``xi = gamma * (+-1)``, with the
 sign being the measured eigenvalue of ``O_L``, and the shot noise is a single
 two-point distribution rather than a heavy tail.  This is the opposite regime
 to Fig. 3, where the frame and B disagree and the variance explodes.
@@ -55,9 +55,8 @@ to Fig. 3, where the frame and B disagree and the variance explodes.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import time
+from dataclasses import dataclass
 
 import numpy as np
 
