@@ -198,3 +198,37 @@ def paper_appendix_p(chi: int = 400,
 def exact_plan() -> CompressionPlan:
     """No truncation anywhere.  Only tractable at small n; the test oracle."""
     return CompressionPlan(*(EXACT,) * 6)
+
+
+def clifford_plan(chi: int = 700, exact_bond: int = 4,
+                  cutoff: float = 1e-12) -> CompressionPlan:
+    """The scheme for the Fig. 4 stabiliser run.
+
+    Two deliberate departures from :func:`paper_appendix_p`:
+
+    *Exact SVD, not randomized.*  Here the objects that get truncated are
+    tiny -- a Clifford layer maps a product Pauli to a product Pauli, so
+    vec(B) stays bond 1 -- and every compression is a rank-1 decision that
+    rsvd would only make noisier.  ``chi`` is still carried, since the paper
+    runs Fig. 4 at bond 700, so a run records whether the cap was ever
+    approached rather than assuming it was not.
+
+    *A zero cutoff on the MPOs, a finite one on the MPS.*  Lambda^-1 and
+    M^dag both sit within ~1e-3 of the identity, so their non-leading singular
+    values -- which carry the entire noise signal -- are 1e-5 to 1e-15
+    *relative* to the leading one, and a relative cutoff discards signal
+    rather than noise.  Measured at n = 6, a 1e-12 cutoff moves a single
+    layer's amplification by 5e-9 and the depth-5 answer by 3e-10; on the
+    standalone M^dag of Appendix M at n = 4 it costs 1e-7.  The MPS objects
+    have no such structure -- their exact rank is 1 -- so they keep the finite
+    cutoff, which is what truncates them back to bond 1 instead of letting
+    them drift up to the cap.
+    """
+    exact = CompressionPolicy(max_bond=exact_bond, cutoff=0.0,
+                              method="svd", fused=True)
+    heavy = CompressionPolicy(max_bond=chi, cutoff=0.0,
+                              method="svd", fused=True)
+    mps = CompressionPolicy(max_bond=chi, cutoff=cutoff,
+                            method="svd", fused=True)
+    return CompressionPlan(layer_mpo=exact, noise_mpo=exact, map_mpo=heavy,
+                           state=mps, observable=mps, gate_split=mps)

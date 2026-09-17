@@ -168,3 +168,148 @@ def save(data, path, **kw):
     import matplotlib.pyplot as plt
     plt.close(fig)
     return path
+
+
+# --- Fig. 4: the stabiliser circuit -----------------------------------------
+# The paper's own encoding, kept because this figure is meant to be read
+# side-by-side with it: green = TEM, orange = ZNE, pink = unmitigated, black
+# dashed = exact, blue = gamma_PEC.  Marker shape and dash carry the same
+# distinctions, so identity never rests on hue alone, and the two curves that
+# must be told apart in panel (d) -- the two TEM arms -- differ by shape
+# (circle / triangle) rather than colour.
+GREEN = "#2e8b57"
+PINK = "#e8828f"
+ZNE_ORANGE = "#e88a2a"
+PEC_BLUE = "#2a4fd6"
+
+
+def _brickwork_schematic(ax, n_show=10, layers=2):
+    """Panel (a): two layers of the circuit, drawn the way Fig. 4a draws them."""
+    import matplotlib.patches as mp
+
+    width = 4.6 * layers
+    for q in range(n_show):
+        ax.plot([0, width], [q, q], color=GRID, lw=1.0, zorder=0)
+    for l in range(layers):
+        x0 = 4.6 * l
+        for q in range(n_show):                      # random 1q Cliffords
+            ax.add_patch(mp.Rectangle((x0 + 0.6, q - 0.3), 0.7, 0.6,
+                                      fc="#bfe3c6", ec=INK, lw=0.8, zorder=2))
+        start = 0 if l % 2 == 0 else 1               # the brick offset
+        for q in range(start, n_show - 1, 2):
+            ax.plot([x0 + 2.2, x0 + 2.2], [q, q + 1], color=INK, lw=1.2, zorder=1)
+            ax.plot([x0 + 2.2], [q], "o", color=INK, ms=5, zorder=2)
+            ax.add_patch(mp.Circle((x0 + 2.2, q + 1), 0.22, fc="white",
+                                   ec=INK, lw=1.2, zorder=2))
+            ax.plot([x0 + 1.98, x0 + 2.42], [q + 1, q + 1], color=INK,
+                    lw=1.0, zorder=3)
+            ax.plot([x0 + 2.2, x0 + 2.2], [q + 0.78, q + 1.22], color=INK,
+                    lw=1.0, zorder=3)
+        ax.add_patch(mp.Rectangle((x0 + 2.9, -0.55), 1.2, n_show - 0.9,
+                                  fc="#e9e8e2", ec="none", zorder=1))
+        for q in range(n_show):                      # the SPL noise layer
+            ax.add_patch(mp.Rectangle((x0 + 3.15, q - 0.3), 0.7, 0.6,
+                                      fc="#f4c79a", ec=INK, lw=0.8, zorder=2))
+        # The y axis is inverted (qubit 0 on top), so "above the register" is
+        # the *smaller* coordinate.
+        ax.text(x0 + 3.5, -1.15, f"noise layer {l + 1}", ha="center",
+                va="center", fontsize=7.5, color=INK)
+    ax.set_xlim(-0.2, width + 0.2)
+    ax.set_ylim(n_show + 0.3, -1.9)
+    ax.axis("off")
+
+
+def fig4(cols, title=None, figsize=(15.5, 3.6), n_show=10):
+    """Draw Fig. 4a-d from a :mod:`tem.examples.fig4` record.
+
+    ``cols`` is the column dict of a run (or its cached ``.npz``); it carries
+    both arms, selected here by the ``arm`` column.
+    """
+    import matplotlib.pyplot as plt
+    from .examples.fig4 import select
+
+    fig, axes = plt.subplots(1, 4, figsize=figsize,
+                             gridspec_kw={"width_ratios": [1.15, 1, 1, 1],
+                                          "wspace": 0.28})
+    _brickwork_schematic(axes[0], n_show=n_show)
+    axes[0].set_title("a", loc="left", fontweight="bold")
+
+    arms = {a: select(cols, a) for a in ("high", "low")}
+    for ax, (arm, letter, ylabel) in zip(
+            axes[1:3],
+            [("high", "b", r"$\langle O_L\rangle$"),
+             ("low", "c", r"$\langle O\rangle$")]):
+        c = arms[arm]
+        order = np.argsort(c["depth"])
+        L = np.asarray(c["depth"])[order]
+        zerr = np.vstack([np.abs(c["zne"] - c["zne_lo"]),
+                          np.abs(c["zne_hi"] - c["zne"])])[:, order]
+        h_zne = ax.errorbar(L, np.asarray(c["zne"])[order], yerr=zerr, fmt="-",
+                            color=ZNE_ORANGE, lw=1.6, marker="s", ms=4,
+                            capsize=2, label="ZNE", zorder=3)
+        h_tem = ax.errorbar(L, np.asarray(c["tem"])[order],
+                            yerr=np.asarray(c["tem_sd"])[order], fmt="-",
+                            color=GREEN, lw=1.8, marker="o", ms=4, capsize=2,
+                            label="TEM", zorder=4)
+        h_noisy, = ax.plot(L, np.asarray(c["noisy"])[order], "-", color=PINK,
+                           lw=1.8, marker="^", ms=4, label="noisy", zorder=2)
+        h_exact, = ax.plot(L, np.asarray(c["exact"])[order], "--",
+                           color="black", lw=1.4, label="exact", zorder=5)
+        ax.set_ylim(0.0, 2.0)
+        ax.set_xlim(L.min() - 2, L.max() + 2)
+        ax.set_xlabel("Circuit depth")
+        ax.set_ylabel(ylabel)
+        ax.set_title(letter, loc="left", fontweight="bold")
+        ax.grid(color=GRID, lw=0.6, alpha=0.7)
+        # Explicit handles: matplotlib would otherwise list the two errorbar
+        # containers after the plain lines, which is not the reading order.
+        ax.legend([h_zne, h_tem, h_noisy, h_exact],
+                  ["ZNE", "TEM", "noisy", "exact"],
+                  fontsize=8, frameon=False, loc="upper left", ncol=2)
+
+    # -- d: the measurement overhead ---------------------------------------
+    axd = axes[3]
+    c = arms["high"]
+    g = np.asarray(c["gamma_pec"], float)
+    order = np.argsort(c["depth"])
+    axd.plot(np.asarray(c["depth"])[order], g[order], "-", color=PEC_BLUE,
+             lw=1.8, label=r"$\gamma_{\rm PEC}$", zorder=2)
+    axd.plot(np.asarray(c["depth"])[order], np.sqrt(g)[order], "-",
+             color=GREEN, lw=1.8, label=r"$\sqrt{\gamma_{\rm PEC}}$", zorder=2)
+    axd.plot(c["depth"], c["overhead"], "o", color=GREEN, ms=5, mfc="none",
+             mew=1.4, label="TEM (b)", zorder=3)
+    axd.plot(arms["low"]["depth"], arms["low"]["overhead"], "^", color=GREEN,
+             ms=5, mfc="none", mew=1.4, label="TEM (c)", zorder=3)
+    axd.set_yscale("log")
+    axd.set_xlabel("Circuit depth")
+    axd.set_ylabel(r"$\Delta \bar O_{\rm n.m.} / \Delta \bar O_{\rm noisy}$")
+    axd.set_title("d", loc="left", fontweight="bold")
+    axd.grid(color=GRID, lw=0.6, alpha=0.7, which="both")
+    axd.legend(fontsize=8, frameon=False, loc="upper left")
+
+    if title:
+        fig.suptitle(title, fontsize=10, y=1.02)
+    fig.tight_layout()
+    return fig
+
+
+def fig4_table(cols) -> str:
+    """One row per depth per arm -- the numbers behind the figure."""
+    from .examples.fig4 import select
+
+    out = [f"{'arm':>5} {'L':>4} {'w':>4} {'noisy':>9} {'TEM':>9} "
+           f"{'+-':>8} {'ZNE':>9} {'gamma_TN':>10} {'gamma_ex':>10} "
+           f"{'rel':>9} {'overhead':>9} {'sqrt(gPEC)':>11} {'bond':>5}"]
+    for arm in ("high", "low"):
+        c = select(cols, arm)
+        for i in np.argsort(c["depth"]):
+            rel = abs(c["gamma_tn"][i] / c["gamma_exact"][i] - 1.0)
+            out.append(
+                f"{arm:>5} {int(c['depth'][i]):>4} {int(c['weight'][i]):>4} "
+                f"{c['noisy'][i]:>9.4f} {c['tem'][i]:>9.4f} "
+                f"{c['tem_sd'][i]:>8.4f} {c['zne'][i]:>9.4f} "
+                f"{c['gamma_tn'][i]:>10.4f} {c['gamma_exact'][i]:>10.4f} "
+                f"{rel:>9.1e} {c['overhead'][i]:>9.4f} "
+                f"{np.sqrt(c['gamma_pec'][i]):>11.4f} "
+                f"{int(c['max_bond'][i]):>5}")
+    return "\n".join(out)

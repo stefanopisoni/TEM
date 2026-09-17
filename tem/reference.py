@@ -142,3 +142,60 @@ def pec_trajectory(circuit, plan, rng, rep=PTM, measure_every=None,
             parity = (rep.expect(observable_mps, state, n).real
                       if observable_mps is not None else np.nan)
             yield li, weight, parity
+
+
+# --- zero-noise extrapolation -----------------------------------------------
+#: The three noise gains of the paper's Fig. 4 (App. L), taken from the
+#: hardware experiment it cites.
+ZNE_GAINS = (1.0, 1.2, 1.6)
+
+
+def zne_extrapolate(gains, values):
+    """Exponential extrapolation to zero noise: fit log y = c - b G, return e^c.
+
+    For a Pauli string under Pauli noise the model is *exact*, and the
+    amplified values obey log y(G) = G log y(1) -- a line through the origin --
+    so the fitted intercept is an unbiased estimate of the noiseless value.
+    Bias is not what breaks ZNE here; variance is.
+
+    Non-positive values carry no logarithm.  They are dropped, and if fewer
+    than two survive the replicate has no extrapolation and returns NaN -- a
+    failure that is counted rather than hidden, since at depth it is the
+    dominant one.
+    """
+    gains, values = np.asarray(gains, float), np.asarray(values, float)
+    ok = values > 0
+    if int(ok.sum()) < 2:
+        return np.nan
+    slope, intercept = np.polyfit(gains[ok], np.log(values[ok]), 1)
+    return float(np.exp(intercept))
+
+
+def zne_bootstrap(means, n_shots, gains=ZNE_GAINS, n_boot=100, rng=None):
+    """The paper's App. L protocol, on +-1 measurement outcomes.
+
+    ``means`` are the true amplified expectation values, one per gain; for a
+    stabiliser circuit under gain G the noise rates scale by G, so each Pauli
+    factor becomes ``f^G`` and the mean is ``<O>_noisy^G``.  One shot set of
+    ``n_shots`` outcomes is drawn per gain (a +-1 sample is a binomial count,
+    so it is drawn as one), the outcomes are resampled ``n_boot`` times, each
+    resampled tuple is extrapolated, and the reported value is the median of
+    that set with the central 68% as the error bar -- "throw away the 16%
+    largest and 16% smallest".
+
+    Returns ``(median, lo, hi, observed, failures)``.
+    """
+    rng = rng if rng is not None else np.random.default_rng()
+    means = np.asarray(means, float)
+    observed = (2.0 * rng.binomial(n_shots, 0.5 * (1.0 + means)) - n_shots) / n_shots
+    draws = np.empty((n_boot, len(means)))
+    for i, y in enumerate(observed):
+        draws[:, i] = (2.0 * rng.binomial(n_shots, 0.5 * (1.0 + y), size=n_boot)
+                       - n_shots) / n_shots
+    vals = np.array([zne_extrapolate(gains, row) for row in draws])
+    good = vals[np.isfinite(vals)]
+    failures = int(n_boot - good.size)
+    if good.size == 0:
+        return np.nan, np.nan, np.nan, observed, failures
+    return (float(np.median(good)), float(np.percentile(good, 16)),
+            float(np.percentile(good, 84)), observed, failures)

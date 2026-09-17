@@ -108,25 +108,46 @@ def mitigate_state(noisy, circuit, plan, rep=PTM):
 
 
 # --- observable-side, direct -------------------------------------------------
-def apply_to_observable(obs_mps, circuit, plan, rep=PTM):
+def _inverse_channel(state, channel, n, policy, rep, prebuilt):
+    """Lambda^-1 on a state: as one prebuilt MPO if offered, else generator by
+    generator.
+
+    The two are the same operator.  Lambda^-1 for SPL noise has an exact bond
+    of 4, so composing its generators into one MPO at cap 4 discards nothing;
+    what the prebuilt form saves is the repetition -- the paper's circuits
+    carry one channel per *unique* cnot layer, so a 100-layer, 1191-generator
+    circuit sweeps two MPOs instead of 119,100.
+    """
+    if prebuilt is not None:
+        hit = prebuilt.get(id(channel))
+        if hit is not None:
+            return policy.apply(hit, state)
+    return apply_channel(state, channel, n, policy, rep, inverse=True)
+
+
+def apply_to_observable(obs_mps, circuit, plan, rep=PTM, noise_inverse=None):
     """Push M^dag's factors through vec(A), giving vec(B) = M^dag(A).
 
     From the adjoint recursion, right-to-left on A:
         phase 1: V_L^-1, ..., V_2^-1
         then:    Lambda_1^-1
         phase 2: V_2, Lambda_2^-1, ..., V_L, Lambda_L^-1
+
+    ``noise_inverse`` optionally maps ``id(channel)`` to a prebuilt Lambda^-1
+    MPO (see :func:`tem.stabiliser.inverse_channel_mpos`); it changes only how
+    often that MPO is assembled, not the arithmetic applied to the observable.
     """
     n, depth = circuit.n_qubits, circuit.depth
     state = obs_mps.copy()
     for l in range(depth - 1, 0, -1):
         state = apply_ops(state, circuit[l].ops, plan.gate_split, rep,
                           inverse=True)
-    state = apply_channel(state, circuit[0].channel, n, plan.observable, rep,
-                          inverse=True)
+    state = _inverse_channel(state, circuit[0].channel, n, plan.observable,
+                             rep, noise_inverse)
     for l in range(1, depth):
         state = apply_ops(state, circuit[l].ops, plan.gate_split, rep)
-        state = apply_channel(state, circuit[l].channel, n, plan.observable,
-                              rep, inverse=True)
+        state = _inverse_channel(state, circuit[l].channel, n, plan.observable,
+                                 rep, noise_inverse)
     return state
 
 

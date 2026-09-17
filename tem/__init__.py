@@ -26,6 +26,9 @@ implementation until the extraction is complete.  Modules present so far:
     weights     Pauli-weight and shadow-norm readout for phys-4 MPS objects
     b3          the paper's Eq. (B.3) double-averaging error protocol
     compress    explicit truncation policy (see the module docstring)
+    stabiliser  the Fig. 4 Clifford experiment: brickwork circuits, Pauli
+                propagation, and the closed forms the tensor network is
+                checked against
 
 Everything here is pure numpy except where quimb objects are passed in; there
 is no qibo dependency anywhere in the package.
@@ -33,7 +36,7 @@ is no qibo dependency anywhere in the package.
 
 from . import (basis, channels, circuit, observable, map, povm,
                estimator, reference, diagnostics, sweep, paper, plot,
-               weights, b3, compress)
+               weights, b3, compress, stabiliser)
 from .basis import Representation, PTM, VEC
 from .channels import SPLGenerator, SPLChannel
 from .circuit import Circuit, Layer
@@ -50,19 +53,22 @@ from .compress import (
     legacy_core,
     paper_appendix_p,
     exact_plan,
+    clifford_plan,
 )
+from .stabiliser import SignedPauli
 
 __version__ = "0.0.0"
 
 __all__ = [
     "basis", "channels", "circuit", "observable", "map", "povm",
     "estimator", "reference", "diagnostics", "sweep", "paper", "plot",
-    "weights", "b3", "compress",
+    "weights", "b3", "compress", "stabiliser",
     "Representation", "PTM", "VEC",
     "SPLGenerator", "SPLChannel", "Circuit", "Layer", "Observable",
     "MitigationMap", "Frame", "PauliFrame", "SICFrame", "paper_frame",
     "PAPER_FRAME", "MemoryBudget",
     "SweepConfig", "SweepPoint", "trotter_sweep", "PAPER", "PaperConfig",
     "CompressionPolicy", "CompressionPlan", "EXACT",
-    "legacy_core", "paper_appendix_p", "exact_plan",
+    "legacy_core", "paper_appendix_p", "exact_plan", "clifford_plan",
+    "SignedPauli",
 ]
