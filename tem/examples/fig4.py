@@ -23,15 +23,21 @@ Four things are ours rather than the paper's, all recorded in the output:
   * the low-weight observable of panel (c) is the paper's own string, but
     which fermionic mode it came from does not matter to anything here.
 
-What this run costs.  The paper reports 63 hours and 100 GB for the depth-100
-point; this reproduction takes minutes and megabytes, and the reason is a
-property of the experiment rather than a shortcut.  TEM applied to the
-*observable* carries B = M^dag(A), and for a Clifford circuit under Pauli
-noise B stays a single Pauli string at bond 1 all the way down -- so the
-bond-700 cap the paper sets is never approached.  Building M^dag as a
-standalone MPO, as Appendix M prescribes, is observable-agnostic and does pay
-that cost.  The run records the bond actually reached so the claim is visible
-in the output rather than asserted here.
+Two routes, one answer.  ``--route observable`` pushes M^dag's factors through
+the observable; for a Clifford circuit under Pauli noise B = M^dag(A) stays a
+single Pauli string at bond 1 all the way down, so the paper's bond-700 cap is
+never approached and the whole sweep costs minutes and megabytes.
+``--route map`` instead builds M^dag as a standalone MPO first, which is
+Appendix M's algorithm and is what the paper's 63 hours and ~100 GB buy: the
+map is observable-agnostic, its bond saturates the cap within three layers,
+and quimb forms each MPO-MPO product in full before compressing it, so one
+intermediate at n = 100, chi = 700 is ~100 GB in float64.
+
+Both compute the same scalar, and because the closed form is known exactly the
+difference between them is not a matter of opinion -- it is the map's
+truncation error at bond 700, which is what Appendix N's convergence question
+is about.  Every depth is checkpointed as it completes, since the map route is
+measured in days.
 """
 from __future__ import annotations
 
