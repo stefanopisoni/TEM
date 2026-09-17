@@ -7,7 +7,8 @@ dense arithmetic that knows nothing about it:
   * Clifford propagation against explicit 2^n x 2^n conjugation;
   * the noisy expectation against a density-matrix simulation;
   * B = M^dag(A) against ``gamma * O_L``, by both observable-side routes and
-    against the dense mitigation map;
+    by the standalone map of Appendix M, all three against the dense
+    mitigation map;
   * the aligned measurement's unbiasedness by enumerating its outcomes.
 """
 import itertools
@@ -15,9 +16,9 @@ import sys
 
 import numpy as np
 
-from tem import channels, map as _map, stabiliser as st
+from tem import map as _map, stabiliser as st
 from tem.basis import PTM
-from tem.compress import clifford_plan, exact_plan
+from tem.compress import clifford_plan
 from tem.examples.fig4 import low_weight_observable
 from tem.tests import dense
 
