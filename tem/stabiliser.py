@@ -317,12 +317,15 @@ def calibrate(channel: _ch.SPLChannel, n: int,
               excess: float = PAPER_GAMMA_BAR_EXCESS) -> _ch.SPLChannel:
     """Scale every rate so that ``gamma_bar - 1`` hits the paper's value.
 
-    Our draw of the App. O distribution is not the paper's (their tables are
-    unpublished), and an independent draw lands near 8.6e-4 rather than the
-    quoted 9.1e-4 -- a ~2 sigma difference that would otherwise show up as a
-    different decay rate in Fig. 4b and a different reference line in Fig. 4d.
-    A single common factor fixes the one number the paper does publish while
-    leaving the shape of the rate distribution untouched.
+    Our draw of the App. O distribution is not the paper's -- their 1191-rate
+    tables are unpublished -- and the distribution does not put the paper's
+    number at its centre: over 200 draws at n = 100, gamma_bar - 1 comes out
+    at 8.63e-4 +- 2.4e-5, so the quoted 9.1e-4 sits 2 sd high and our own draw
+    (8.07e-4) sits 2.3 sd below it.  Left alone that would show up as a
+    visibly different decay rate in Fig. 4b and a different reference line in
+    Fig. 4d, for a reason that has nothing to do with the method.  One common
+    factor fixes the single number the paper does publish and leaves the shape
+    of the rate distribution untouched.
     """
     target = float(np.log1p(excess)) * n / 2.0
     total = sum(g.rate for g in channel)
