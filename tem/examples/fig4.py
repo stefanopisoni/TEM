@@ -38,8 +38,8 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from dataclasses import dataclass, field, asdict
-from typing import Optional, Sequence, Tuple
+from dataclasses import asdict, dataclass
+from typing import Tuple
 
 import numpy as np
 

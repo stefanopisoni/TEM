@@ -56,7 +56,8 @@ to Fig. 3, where the frame and B disagree and the variance explodes.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Sequence, Tuple
+
+import time
 
 import numpy as np
 
@@ -239,8 +240,7 @@ def layer_strings(circuit: Circuit, sp: SignedPauli, backward=False):
         for l in range(circuit.depth - 1, -1, -1):
             out[l] = cur
             cur = conjugate(cur, circuit[l].ops, inverse=True)
-        out.append(cur)                      # index L: the pre-circuit string
-        return out[:circuit.depth], cur
+        return out, cur                      # cur: the string before layer 1
     cur = sp
     for l in range(circuit.depth):
         cur = conjugate(cur, circuit[l].ops)
@@ -469,8 +469,6 @@ def tem_amplification(circuit: Circuit, obs_string: SignedPauli, plan,
     proportional to the observable -- which for an exact run is zero, and for
     a truncated one is the error the truncation introduced.
     """
-    import time
-
     t0 = time.perf_counter()
     n = circuit.n_qubits
     A = obs_string.as_observable().as_mps(n, rep)
