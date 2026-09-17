@@ -30,6 +30,7 @@ No `qibo` dependency. Pure numpy except where `quimb` objects are passed in.
 | `weights` | `pauli_weight.py` | verbatim copy |
 | `b3` | `b3_protocol.py` | verbatim copy |
 | `compress` | — | **new** |
+| `stabiliser` | — | **new** |
 
 `Representation` replaces the monolith's module-level `REPRESENTATION` global.
 The basis is now a value (`PTM` / `VEC`), so both can exist in one process —
@@ -123,6 +124,41 @@ python3 -m tem.examples.reproduce_fig3 --replot x.npz  # restyle, no physics
 ```
 
 The full run checkpoints to `*.partial.npz` after every step.
+
+### Fig. 4: the stabiliser circuit
+
+The paper's second experiment -- 100 qubits, brick-wall cnots with random
+single-qubit Cliffords, depth 0 to 100, one SPL channel per unique cnot layer
+at the published effective noise `gamma_bar - 1 = 9.1e-4`.
+
+```
+python3 -m tem.tests.test_stabiliser            # dense checks at n = 4
+python3 -m tem.examples.fig4 --validate         # the configuration at n = 100
+python3 -m tem.examples.fig4 --run --depths 0:100:5 --stem fig4_paper
+python3 -m tem.examples.fig4 --map-bond-study   # App. M's map, beside this one
+sbatch tem/examples/submit_fig4.slurm           # the same, on the cluster
+```
+
+It earns its place because **every quantity has a closed form**, so the
+tensor network is checked rather than trusted. A Clifford layer maps a
+product Pauli to a product Pauli and SPL noise is diagonal in the Pauli
+basis, so `B = M^dag(O_L) = gamma O_L` exactly, with `gamma = prod_l 1/f_l`
+and `<O_L>_noisy = 1/gamma`. Over the whole depth-100 sweep the pipeline
+agrees with that to `3e-11`, and vec(B) never leaves bond 1.
+
+Which is also why this run takes minutes where the paper reports 63 hours and
+100 GB: Appendix M builds `M^dag` standalone, independently of the observable,
+and *that* is the object needing bond 700. `--map-bond-study` measures both at
+a size where the standalone map is still affordable (n = 8, chi = 256): the
+map saturates the cap at depth 2 at ~25 s per layer, the observable route
+stays at bond 1 at milliseconds, and the two agree to 1e-13.
+
+Two truncation lessons came out of it, both now encoded in
+`compress.clifford_plan`. MPOs here must use `cutoff = 0`: `M^dag` and
+`Lambda^-1` sit within 1e-3 of the identity, so their non-leading singular
+values *are* the noise signal and a relative cutoff deletes it. And the MPS
+objects must keep a finite cutoff, or they drift up to the cap instead of
+truncating back to their true rank of 1.
 
 ## Still at the root
 
