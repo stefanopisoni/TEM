@@ -10,10 +10,17 @@
 # Fig. 4 through Appendix M's algorithm: build the mitigation map as a
 # standalone MPO at bond dimension 700, then apply it to the observable.
 #
-#   sbatch -p sim      -t 12:00:00     --mem=600G -c 32 \
-#          --export=ALL,TEM_FIG4_DEPTHS=0:40:10 tem/examples/submit_fig4_map.slurm
-#   sbatch -p long_sim -t 10-00:00:00  --mem=900G -c 48 \
-#          --export=ALL,TEM_FIG4_DEPTHS=0:100:10 tem/examples/submit_fig4_map.slurm
+#   sbatch -p sim -t 2-00:00:00 --mem=500G -c 48 \
+#          --export=ALL,TEM_FIG4_DEPTHS=0:40:5 tem/examples/submit_fig4_map.slurm
+#   sbatch -p sim -t 4-00:00:00 --mem=500G -c 48 \
+#          --export=ALL,TEM_FIG4_DEPTHS=0:100:5 tem/examples/submit_fig4_map.slurm
+#
+# TEM_FIG4_SVD selects the compression of the accumulating map: "rsvd" is
+# Appendix P's choice and the default here, "svd" is exact.  It is not a
+# detail -- measured on this circuit at n = 100, chi = 700, an exact SVD costs
+# about two hours per layer (three bond-2800 products, each compressed by a
+# 44800 x 2800 LAPACK SVD at every site), which is 8 days for depth 100.  The
+# paper's 63 hours are rsvd's.
 #
 # Why the memory request is large.  quimb forms an MPO-MPO product in full
 # before compressing it, so applying a bond-4 factor to the bond-700 map
@@ -37,6 +44,7 @@ readonly STEM="${RUN_DIR}/fig4_map"
 readonly DEPTHS="${TEM_FIG4_DEPTHS:-0:100:10}"
 readonly CHI="${TEM_FIG4_CHI:-700}"
 readonly NQUBITS="${TEM_FIG4_N:-100}"
+readonly SVD="${TEM_FIG4_SVD:-rsvd}"
 
 mkdir -p "${RUN_DIR}"
 
@@ -56,13 +64,14 @@ printf 'repo=%s commit=%s\n' "${TEM_REPO}" \
 printf 'run_dir=%s cpus=%s mem=%s time=%s\n' "${RUN_DIR}" \
     "${SLURM_CPUS_PER_TASK}" "${SLURM_MEM_PER_NODE:-?}" \
     "$(squeue -j "${SLURM_JOB_ID}" -h -o %l)"
-printf 'route=map n=%s chi=%s depths=%s\n' "${NQUBITS}" "${CHI}" "${DEPTHS}"
+printf 'route=map n=%s chi=%s depths=%s svd=%s\n' "${NQUBITS}" "${CHI}" "${DEPTHS}" "${SVD}"
 
 cd "${TEM_REPO}"
 
 printf '\n=== run ===\n'
 srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK}" \
     "${TEM_ENV}/bin/python" -m tem.examples.fig4 --run --route map --no-zne \
+    --svd-method "${SVD}" \
     --n "${NQUBITS}" --chi "${CHI}" --depths "${DEPTHS}" --stem "${STEM}"
 
 # The closed form is exact for this circuit, so the map's truncation error is
