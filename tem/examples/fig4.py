@@ -136,7 +136,6 @@ class Point:
 
 
 ARMS = ("high", "low")
-ARM_LABEL = {"high": "high Pauli weight", "low": "low Pauli weight"}
 
 
 def run(cfg: Fig4Config, rep=PTM, verbose=True):
