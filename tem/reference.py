@@ -183,7 +183,12 @@ def zne_bootstrap(means, n_shots, gains=ZNE_GAINS, n_boot=100, rng=None):
     that set with the central 68% as the error bar -- "throw away the 16%
     largest and 16% smallest".
 
-    Returns ``(median, lo, hi, observed, failures)``.
+    Returns ``(median, lo, hi, observed, failures, dropped)``.  ``dropped`` is
+    how many of the ``n_boot x len(gains)`` resampled values came out
+    non-positive and so carried no logarithm -- at depth this is not rare and
+    it is what turns a three-point extrapolation into a two-point one, so it
+    is recorded rather than left implicit.  ``failures`` counts the replicates
+    where fewer than two survived and no extrapolation exists at all.
     """
     rng = rng if rng is not None else np.random.default_rng()
     means = np.asarray(means, float)
@@ -195,7 +200,8 @@ def zne_bootstrap(means, n_shots, gains=ZNE_GAINS, n_boot=100, rng=None):
     vals = np.array([zne_extrapolate(gains, row) for row in draws])
     good = vals[np.isfinite(vals)]
     failures = int(n_boot - good.size)
+    dropped = int((draws <= 0.0).sum())
     if good.size == 0:
-        return np.nan, np.nan, np.nan, observed, failures
+        return np.nan, np.nan, np.nan, observed, failures, dropped
     return (float(np.median(good)), float(np.percentile(good, 16)),
-            float(np.percentile(good, 84)), observed, failures)
+            float(np.percentile(good, 84)), observed, failures, dropped)

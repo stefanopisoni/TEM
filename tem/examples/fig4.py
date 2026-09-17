@@ -117,6 +117,7 @@ class Point:
     zne_lo: float
     zne_hi: float
     zne_fail: int
+    zne_dropped: int            # resampled gain values with no logarithm
     seconds: float
 
     @property
@@ -192,7 +193,7 @@ def run(cfg: Fig4Config, rep=PTM, verbose=True):
             tem_sd = float(xi.std(ddof=1) / np.sqrt(cfg.n_shots))
 
             zmeans = np.array([noisy_mean ** g for g in cfg.zne_gains])
-            zmed, zlo, zhi, _obs, zfail = reference.zne_bootstrap(
+            zmed, zlo, zhi, _obs, zfail, zdrop = reference.zne_bootstrap(
                 zmeans, cfg.n_shots, cfg.zne_gains, cfg.zne_boot, rng)
 
             p = Point(arm=arm, depth=depth, weight=measured.weight,
@@ -201,7 +202,8 @@ def run(cfg: Fig4Config, rep=PTM, verbose=True):
                       tem=tem, tem_sd=tem_sd, gamma_tn=tn.gamma,
                       gamma_exact=gamma_exact, residual=tn.residual,
                       max_bond=tn.max_bond, zne=zmed, zne_lo=zlo, zne_hi=zhi,
-                      zne_fail=zfail, seconds=time.perf_counter() - t0)
+                      zne_fail=zfail, zne_dropped=zdrop,
+                      seconds=time.perf_counter() - t0)
             points.append(p)
             if verbose:
                 print(f"  {arm:>4} L={depth:>3}  w={p.weight:>3}  "
