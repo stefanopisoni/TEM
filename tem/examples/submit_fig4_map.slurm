@@ -90,8 +90,11 @@ for i in order:
     print(f"  {str(d['arm'][i]):>5} {int(d['depth'][i]):>6} "
           f"{int(d['map_bond'][i]):>9} {d['gamma_tn'][i]:>12.5f} "
           f"{d['gamma_exact'][i]:>12.5f} {rel[i]:>10.2e}")
+# The ZNE columns are NaN by construction when the arm is switched off, which
+# is the whole point of --no-zne; everything else must be finite.
+ZNE = {"zne", "zne_lo", "zne_hi"}
 bad = [f"{k}: non-finite" for k in d.files
-       if np.asarray(d[k]).dtype.kind in "fc"
+       if k not in ZNE and np.asarray(d[k]).dtype.kind in "fc"
        and not np.all(np.isfinite(np.asarray(d[k])))]
 print("\n".join(f"  {b}" for b in bad) if bad else "  all arrays finite")
 sys.exit(1 if bad else 0)
