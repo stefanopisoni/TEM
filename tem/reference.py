@@ -74,6 +74,28 @@ def exact_parity(state, signs=None):
     return float(np.dot(s, np.abs(state) ** 2).real)
 
 
+def exact_expectation(state, pauli_terms, n):
+    """``<psi|A|psi>`` for ``A = sum_i c_i P_i`` on a dense pure state.
+
+    Each Pauli string is applied to the state rather than materialised as a
+    2^n x 2^n matrix, so this costs O(k 2^n) for k terms.  Used for the
+    noiseless reference arm, where the state is pure and no density matrix is
+    needed -- evolving one as a phys-4 MPS instead would carry bond up to
+    (2^(n/2))^2 and truncate, which is precisely the error this avoids.
+    """
+    total = 0.0
+    for c, string in pauli_terms:
+        if len(string) != n:
+            raise ValueError(f"term {string!r} is not {n} characters")
+        v = np.asarray(state, dtype=complex)
+        for q, letter in enumerate(string):
+            if letter == "I":
+                continue
+            v = apply_dense_gate(v, PAULI_MATRICES[letter], (q,), n)
+        total += float(c) * float(np.vdot(state, v).real)
+    return total
+
+
 def exact_statevector(circuit, measure_at=None):
     """Noiseless dense evolution, returning {layer_index: statevector}.
 

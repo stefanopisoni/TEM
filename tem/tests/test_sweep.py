@@ -208,5 +208,27 @@ chk("tuning does not change the mean",
     [max(abs(a.tem - b.tem) for a, b in zip(pts[1:], pts2[1:]))], [0.0],
     tol=1e-12)
 
+# --- the noiseless arm must not be truncated --------------------------------
+print("\nsweep: the noiseless arm is exact, whatever chi the noisy arm uses")
+# The ideal state is pure, so a dense statevector is exact and cheap.  Carrying
+# it as a phys-4 density MPS instead reaches bond (2^(n/2))^2 and truncates
+# against the same cap as the noisy arm -- silently corrupting the ground truth
+# every other arm is judged against.  At chi = 8 that error is 1.6e-1.
+from tem import reference as _rf                                    # noqa: E402
+_snaps = _rf.exact_statevector(circ, measure_at={4 * t for t in (1, 2)})
+_truth = {t: _rf.exact_parity(_snaps[4 * t]) for t in (1, 2)}
+_err = {}
+for _flag in (True, False):
+    _pts = sw.trotter_sweep(sw.SweepConfig(
+        circuit=circ, observable=obs, plan=legacy_core(8, cutoff=0.0), rep=PTM,
+        frame=povm.paper_frame(), n_steps=2, b3_q=10, b3_m=100, b3_runs=3,
+        weight_readout=False, exact_reference=_flag), verbose=False)
+    _err[_flag] = max(abs(p.ideal - _truth[p.t]) for p in _pts if p.t > 0)
+chk("exact_reference is exact at chi = 8", [_err[True]], [0.0], tol=1e-12)
+chk("the density-MPS route is not", [_err[False] > 1e-3], [True])
+chk("exact_expectation == exact_parity for Z^n",
+    [_rf.exact_expectation(_snaps[4], obs.pauli_strings(N), N)],
+    [_rf.exact_parity(_snaps[4])], tol=1e-12)
+
 print("\n" + ("ALL PASS" if FAIL == 0 else f"{FAIL} FAILURES"))
 raise SystemExit(1 if FAIL else 0)

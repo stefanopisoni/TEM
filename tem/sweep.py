@@ -35,6 +35,7 @@ import numpy as np
 
 from . import b3 as _b3
 from . import diagnostics as diag
+from . import reference as _ref
 from . import estimator as est
 from . import map as _map
 from .basis import BLAS_NAME, PTM
@@ -65,6 +66,12 @@ class SweepConfig:
     paper_shots: int = 300 * 10_000
     tune_frame: bool = False               # re-optimise the frame per step
     weight_readout: bool = True
+    # The noiseless arm is a *pure* state, so a dense state vector is both
+    # exact and cheap; carrying it as a phys-4 density MPS instead reaches bond
+    # (2^(n/2))^2 and truncates against the same cap as the noisy arm, which
+    # silently corrupts the ground truth the other arms are judged against.
+    exact_reference: bool = True
+    exact_reference_max_n: int = 16
     b3_runs: int = 200
     b3_q: int = 300
     b3_m: int = 10_000
@@ -167,16 +174,22 @@ def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
 
     ideal_state = rep.zero_state(n)
     noisy_state = rep.zero_state(n)
+    obs_terms = cfg.observable.pauli_strings(n)
+    use_psi = cfg.exact_reference and n <= cfg.exact_reference_max_n
+    psi = _ref.zero_statevector(n) if use_psi else None
     mm = _map.MitigationMap(cfg.circuit, plan, rep)
     frame = cfg.frame
 
     wanted = set(cfg.steps)
-    points = ([_zero_point(cfg, rep.expect(A, rep.zero_state(n), n).real)]
-              if cfg.include_zero else [])
+    a0 = (_ref.exact_expectation(_ref.zero_statevector(n), obs_terms, n)
+          if use_psi else rep.expect(A, rep.zero_state(n), n).real)
+    points = [_zero_point(cfg, a0)] if cfg.include_zero else []
     for t in range(1, max(wanted, default=0) + 1):
         t0 = time.perf_counter()
         lo, hi = (t - 1) * cfg.sublayers_per_step, t * cfg.sublayers_per_step
         for layer in cfg.circuit.layers[lo:hi]:
+            if use_psi:
+                psi = _ref.advance_statevector(psi, layer, n)
             _map.apply_ops(ideal_state, layer.ops, plan.gate_split, rep)
             _map.apply_ops(noisy_state, layer.ops, plan.gate_split, rep)
             noisy_state = _map.apply_channel(noisy_state, layer.channel, n,
@@ -185,7 +198,8 @@ def trotter_sweep(cfg: SweepConfig, verbose=True, on_point=None):
         if t not in wanted:
             continue
 
-        e_ideal = rep.expect(A, ideal_state, n).real
+        e_ideal = (_ref.exact_expectation(psi, obs_terms, n) if use_psi
+                   else rep.expect(A, ideal_state, n).real)
         e_noisy = rep.expect(A, noisy_state, n).real
         mm.extend_to(hi)
         B = mm.observable(A)
