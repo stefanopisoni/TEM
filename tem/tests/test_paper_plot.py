@@ -203,6 +203,13 @@ chk("panel d is logarithmic in the overhead",
 chk("the schematic has no axes", not f4fig.axes[0].axison)
 plt.close(f4fig)
 
+ftr = plot.fig4_truncation(cols4)
+chk("truncation panel is logarithmic", ftr.axes[0].get_yscale() == "log")
+chk("truncation panel plots both arms and the noise floor",
+    len(ftr.axes[0].get_legend().get_texts()) == 3,
+    str([t.get_text() for t in ftr.axes[0].get_legend().get_texts()]))
+plt.close(ftr)
+
 with tempfile.TemporaryDirectory() as d:
     p4 = os.path.join(d, "f4.npz")
     f4.save(pts4, cfg4, p4)

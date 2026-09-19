@@ -343,3 +343,58 @@ def fig4_table(cols) -> str:
                 f"{np.sqrt(c['gamma_pec'][i]):>11.4f} "
                 f"{int(c['max_bond'][i]):>5}")
     return "\n".join(out)
+
+
+def fig4_truncation(cols, title=None, figsize=(6.6, 4.4)):
+    """The standalone map's truncation error against the shot noise it must beat.
+
+    Only the ``--route map`` runs have anything to show here: the observable
+    route keeps vec(B) at bond 1, so its error is round-off at every depth.
+    For the map route the quantity is measurable rather than inferred, because
+    a Clifford circuit under Pauli noise has a closed form for gamma -- which
+    is what makes this the convergence study of Appendix N with the answer
+    known.
+
+    Plotted against it is one standard error on the mitigated value, since
+    that is what decides whether the truncation matters: a bias below the
+    shot noise cannot be seen in Fig. 4b or 4c.
+    """
+    import matplotlib.pyplot as plt
+    from .examples.fig4 import select
+
+    fig, ax = plt.subplots(figsize=figsize)
+    style = {"high": ("o-", GREEN, "high Pauli weight"),
+             "low": ("^--", PEC_BLUE, "low Pauli weight")}
+    for arm, (fmt, colour, label) in style.items():
+        c = select(cols, arm)
+        o = np.argsort(c["depth"])
+        L = np.asarray(c["depth"], float)[o]
+        rel = np.abs(np.asarray(c["gamma_tn"], float)[o]
+                     / np.asarray(c["gamma_exact"], float)[o] - 1.0)
+        ax.plot(L[rel > 0], rel[rel > 0], fmt, color=colour, lw=1.8, ms=5,
+                mec="white", mew=0.8, label=f"map truncation, {label}",
+                zorder=3)
+
+    c = select(cols, "high")
+    o = np.argsort(c["depth"])
+    sd = np.asarray(c["tem_sd"], float)[o]
+    L = np.asarray(c["depth"], float)[o]
+    ax.fill_between(L[sd > 0], 1e-18, sd[sd > 0], color=ORANGE, alpha=0.16,
+                    zorder=1, label=r"below one shot-noise $\sigma$")
+    ax.plot(L[sd > 0], sd[sd > 0], "-", color=ORANGE, lw=1.4, zorder=2)
+
+    ax.set_yscale("log")
+    # Round-off sits near 1e-13 and the shot noise near 1e-2, so those two
+    # decades either side are all the range the data needs; letting the axis
+    # run to 1e-16 would spend half the panel on empty space.
+    lo = min(1e-13, float(np.nanmin(sd[sd > 0])) * 1e-11)
+    ax.set_ylim(lo, float(np.nanmax(sd[sd > 0])) * 6.0)
+    ax.set_xlabel("Circuit depth")
+    ax.set_ylabel(r"$|\gamma_{\rm TN}/\gamma_{\rm exact} - 1|$")
+    ax.set_xticks(_depth_ticks(L))
+    ax.grid(color=GRID, lw=0.6, alpha=0.7, which="both")
+    ax.legend(fontsize=8.5, frameon=False, loc="lower right")
+    if title:
+        ax.set_title(title, fontsize=10)
+    fig.tight_layout()
+    return fig
