@@ -1,0 +1,910 @@
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=24mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{booktabs,longtable,tabularx,array,multirow}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[colorlinks=true,
+            linkcolor=blue!45!black,
+            urlcolor=blue!45!black,
+            citecolor=blue!45!black]{hyperref}
+
+\definecolor{navy}{HTML}{17324D}
+\definecolor{blue}{HTML}{2D6CDF}
+\definecolor{green}{HTML}{238B57}
+\definecolor{orange}{HTML}{E68A2E}
+\definecolor{red}{HTML}{C4473A}
+\definecolor{purple}{HTML}{7157A8}
+\definecolor{lightblue}{HTML}{EAF2FF}
+\definecolor{lightgreen}{HTML}{EAF6EF}
+\definecolor{lightorange}{HTML}{FFF3E4}
+\definecolor{lightred}{HTML}{FCECE9}
+\definecolor{lightgray}{HTML}{F4F7F9}
+
+\setlist[itemize]{leftmargin=1.5em,itemsep=2pt,topsep=3pt}
+\setlist[enumerate]{leftmargin=1.7em,itemsep=3pt,topsep=3pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+\emergencystretch=2em
+
+\newcommand{\Tr}{\operatorname{Tr}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Id}{\mathcal{I}}
+\newcommand{\M}{\mathcal{M}}
+\newcommand{\N}{\mathcal{N}}
+\newcommand{\F}{\mathcal{F}}
+\newcommand{\D}{\mathcal{D}}
+\newcommand{\ii}{\mathrm{iid}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\paper}{Filippov \emph{et al.}}
+
+\newenvironment{takeaway}[1][Main point]
+{\begin{center}\begin{minipage}{0.94\linewidth}
+ \color{navy}\rule{\linewidth}{0.7pt}\par
+ \textbf{#1.}\ \ignorespaces}
+{\par\rule{\linewidth}{0.7pt}\end{minipage}\end{center}}
+
+\newenvironment{warningbox}[1][Important]
+{\begin{center}\begin{minipage}{0.94\linewidth}
+ \color{red}\rule{\linewidth}{0.7pt}\par
+ \textbf{#1.}\ \ignorespaces}
+{\par\rule{\linewidth}{0.7pt}\end{minipage}\end{center}}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+
+\title{\textbf{TEM Sampling, Variance, and Biased Local Frames}\\[2mm]
+       \large A ground-up explanation of the Figure~3 reproduction}
+\author{TEM reproduction project}
+\date{17 September 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This note explains, from first principles, why our attempts to reproduce
+Fig.~3 of \paper~\cite{filippov2023} produced apparently contradictory
+variance estimates.  The tensor-network error-mitigation map is not the main
+mystery.  The difficult part is the measurement estimator.  The paper uses a
+strongly $Z$-biased local informationally complete frame,
+$(p_X,p_Y,p_Z)=(10^{-3},10^{-3},0.998)$.  This is excellent for measuring
+$Z^{\otimes 10}$ directly, but TEM replaces that observable by
+$B=\M^\dagger(O)$, which can contain $X$ and $Y$ components.  Those components
+are sampled rarely and acquire large inverse-probability weights.  The
+estimator remains unbiased, but its distribution becomes heavy-tailed.  We
+derive this effect, distinguish the two sampling protocols we implemented,
+compare our fixed-basis and per-shot cluster runs, assess what is and is not
+specified by the paper, and conclude with a prioritized implementation plan.
+\end{abstract}
+
+\tableofcontents
+\bigskip
+
+\begin{takeaway}[Bottom line]
+Three statements resolve most of the confusion:
+\begin{enumerate}
+\item \textbf{Unbiased does not mean low variance.}  An estimator can converge
+      to the correct value and still require an impractically large number of
+      shots.
+\item \textbf{A finite-run error bar can miss unseen rare events.}  If the
+      dataset never enters the basis sectors carrying the largest weights,
+      its empirical variance is too small.
+\item \textbf{Basis refresh cadence matters.}  Drawing $Q$ bases and repeating
+      each one $M$ times is not the same experiment as drawing $QM$ independent
+      bases, even though both use $QM$ shots.
+\end{enumerate}
+\end{takeaway}
+
+%=============================================================================
+\section{From a quantum measurement to a scalar estimator}
+
+A circuit prepares a state $\rho$.  We want the expectation of a Hermitian
+observable $O$,
+\begin{equation}
+  \langle O\rangle_\rho = \Tr(\rho O).
+  \label{eq:target}
+\end{equation}
+A single projective measurement does not reveal $\rho$; it returns a random
+outcome.  To reuse one measurement dataset for many observables, the paper
+uses a local informationally complete (IC) measurement.  On each qubit one
+first chooses a Pauli basis $a\in\{X,Y,Z\}$ with probability $p_a$, then
+records a sign $s\in\{+1,-1\}$.
+
+For one qubit define
+\begin{align}
+  P_{a,s} &= \frac{1}{2}(I+s\sigma_a),
+  \label{eq:projector}\\
+  \Pi_{a,s} &= p_a P_{a,s},
+  \qquad p_X+p_Y+p_Z=1.
+  \label{eq:povm-effect}
+\end{align}
+The six operators $\{\Pi_{a,s}\}$ form a POVM because
+\begin{equation}
+  \sum_{a,s}\Pi_{a,s}
+  =\sum_a p_a(P_{a,+}+P_{a,-})=I.
+\end{equation}
+They span the four-dimensional one-qubit operator space whenever every $p_a$
+is nonzero, so the measurement is informationally complete.
+
+\begin{center}
+\begin{tikzpicture}[node distance=8mm,font=\small]
+\node[draw=blue,fill=lightblue,rounded corners,minimum width=28mm,
+      minimum height=10mm,align=center] (basis) {draw basis\\$a\sim(p_X,p_Y,p_Z)$};
+\node[draw=green,fill=lightgreen,rounded corners,minimum width=28mm,
+      minimum height=10mm,align=center,right=of basis] (measure) {measure\\$s\in\{\pm1\}$};
+\node[draw=orange,fill=lightorange,rounded corners,minimum width=32mm,
+      minimum height=10mm,align=center,right=of measure] (dual) {build dual\\$D_{a,s}=\F^{-1}(P_{a,s})$};
+\node[draw=red,fill=lightred,rounded corners,minimum width=28mm,
+      minimum height=10mm,align=center,right=of dual] (score) {score\\$\xi=\Tr(D_{a,s}B)$};
+\draw[-{Latex}] (basis)--(measure);
+\draw[-{Latex}] (measure)--(dual);
+\draw[-{Latex}] (dual)--(score);
+\end{tikzpicture}
+\end{center}
+
+%=============================================================================
+\section{The frame operator and the dual snapshots}
+
+\subsection{The local measurement frame}
+
+A convenient frame operator is the channel obtained by averaging over the
+random measurement basis and forgetting the sign,
+\begin{equation}
+  \F(A)
+  :=\sum_{a\in\{X,Y,Z\}}p_a
+    \sum_{s=\pm1}P_{a,s}A P_{a,s}.
+  \label{eq:frame}
+\end{equation}
+The inner sum is dephasing in basis $a$.  Since the Pauli operators diagonalize
+these dephasing channels,
+\begin{equation}
+  \F(I)=I,
+  \qquad
+  \F(\sigma_a)=p_a\sigma_a.
+  \label{eq:frame-spectrum}
+\end{equation}
+Thus
+\begin{equation}
+  \F^{-1}(I)=I,
+  \qquad
+  \F^{-1}(\sigma_a)=\frac{1}{p_a}\sigma_a.
+  \label{eq:frame-inverse}
+\end{equation}
+Applying the inverse frame to the observed projector gives the dual snapshot
+used in Appendix~A of the paper,
+\begin{equation}
+  D_{a,s}
+  :=\F^{-1}(P_{a,s})
+  =\frac{1}{2}\left(I+\frac{s}{p_a}\sigma_a\right).
+  \label{eq:dual}
+\end{equation}
+The factor $1/p_a$ is the origin of both unbiased reconstruction and variance
+amplification.
+
+\subsection{Direct proof of unbiasedness}
+
+Write
+\begin{equation}
+  \rho=\frac{1}{2}\left(I+r_X X+r_Y Y+r_Z Z\right).
+\end{equation}
+The joint probability of selecting basis $a$ and obtaining sign $s$ is
+\begin{equation}
+  \Pr(a,s)=\Tr(\rho\Pi_{a,s})
+           =\frac{p_a}{2}(1+s r_a).
+\end{equation}
+The average snapshot is
+\begin{align}
+  \E[D]
+  &=\sum_{a,s}\Pr(a,s)D_{a,s} \notag\\
+  &=\sum_a\sum_{s=\pm1}
+    \frac{p_a}{2}(1+s r_a)
+    \frac{1}{2}\left(I+\frac{s}{p_a}\sigma_a\right)\notag\\
+  &=\sum_a\left(\frac{p_a}{2}I+\frac{r_a}{2}\sigma_a\right)
+   =\rho.
+  \label{eq:unbiased-state}
+\end{align}
+Therefore, for any operator $B$,
+\begin{equation}
+  \E[\xi]
+  =\E[\Tr(DB)]
+  =\Tr(\rho B),
+  \qquad
+  \xi:=\Tr(DB).
+  \label{eq:unbiased-score}
+\end{equation}
+
+\begin{takeaway}[Unbiasedness is only an ensemble statement]
+Equation~\eqref{eq:unbiased-score} specifies the mean over infinitely many
+repetitions of the complete random experiment.  It does not imply that one
+finite run is stable, Gaussian, or adequately described by its observed
+sample variance.
+\end{takeaway}
+
+%=============================================================================
+\section{The multi-qubit product frame}
+
+For $N$ qubits, basis choices and frame operators are local:
+\begin{equation}
+  \F_N=\bigotimes_{j=1}^N\F_j,
+  \qquad
+  D_{\bm a,\bm s}=\bigotimes_{j=1}^N D_{a_j,s_j}.
+  \label{eq:product-frame}
+\end{equation}
+Let
+\begin{equation}
+  P=\bigotimes_{j=1}^N\sigma_{\alpha_j},
+  \qquad
+  \alpha_j\in\{I,X,Y,Z\},
+\end{equation}
+be a Pauli string.  It is an eigenoperator of the product frame:
+\begin{equation}
+  \F_N(P)=\pi(P)P,
+  \qquad
+  \pi(P):=\prod_{j:\alpha_j\neq I}p_{\alpha_j}.
+  \label{eq:string-frame-eigenvalue}
+\end{equation}
+Consequently,
+\begin{equation}
+  \F_N^{-1}(P)=\frac{1}{\pi(P)}P.
+  \label{eq:string-frame-inverse}
+\end{equation}
+To estimate a specific Pauli string, the sampled basis must match every
+non-identity letter.  When it matches, the score contains the reciprocal
+$1/\pi(P)$.  In the simplest state-independent scaling estimate,
+\begin{equation}
+  \E[\xi_P^2]\sim\frac{1}{\pi(P)},
+  \qquad
+  \operatorname{SE}(\bar\xi_P)sim
+  \sqrt{\frac{1}{S\,\pi(P)}}.
+  \label{eq:pauli-second-moment-scaling}
+\end{equation}
+This is ordinary importance sampling: a rare event is compensated by a large
+inverse-probability weight.
+
+%=============================================================================
+\section{Why the biased frame helps, and why it can fail}
+
+For Fig.~3 the paper chooses
+\begin{equation}
+  p_X=p_Y=10^{-3},
+  \qquad p_Z=0.998.
+  \label{eq:paper-frame}
+\end{equation}
+This is an excellent frame for measuring $O=Z^{\otimes10}$ directly: almost
+every qubit is measured in $Z$, and $p_Z^{-10}\approx1.02$.  It is hostile to
+transverse components.  For the one-qubit observable $B=X$, the score behaves
+schematically as
+\begin{equation}
+  \xi_X=
+  \begin{cases}
+    0, & \text{if the selected basis is $Y$ or $Z$},\\
+    +10^3\text{ or }-10^3, & \text{if the selected basis is $X$}.
+  \end{cases}
+  \label{eq:one-qubit-heavy-tail}
+\end{equation}
+Most observations are zero; rare observations are huge.
+
+For a term with $k$ specified transverse letters, each having probability
+$10^{-3}$, the basic scales are as follows.  The final column uses
+Eq.~\eqref{eq:pauli-second-moment-scaling} with $S=3\times10^6$.
+
+\begin{center}
+\begin{tabular}{ccccc}
+\toprule
+$k$ & basis-match probability & score scale & expected matches & idealized SE\\
+\midrule
+1 & $10^{-3}$  & $10^3$  & $3.0\times10^3$ & $1.83\times10^{-2}$\\
+2 & $10^{-6}$  & $10^6$  & $3$               & $5.77\times10^{-1}$\\
+3 & $10^{-9}$  & $10^9$  & $3.0\times10^{-3}$& $1.83\times10^{1}$\\
+4 & $10^{-12}$ & $10^{12}$& $3.0\times10^{-6}$& $5.77\times10^{2}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Across ten qubits, the probability that a local basis letter is either $X$ or
+$Y$ is $p_\perp=0.002$.  If $K$ is the number of transverse letters in one
+ten-qubit basis string,
+\begin{equation}
+  K\sim\operatorname{Binomial}(10,0.002),
+  \qquad
+  \Pr(K=k)=\binom{10}{k}(0.002)^k(0.998)^{10-k}.
+  \label{eq:transverse-binomial}
+\end{equation}
+
+\begin{center}
+\begin{tabular}{cccc}
+\toprule
+$k$ & $\Pr(K=k)$ & expected in $Q=300$ bases & expected in $S=3\times10^6$ bases\\
+\midrule
+0 & $9.801790\times10^{-1}$ & $294.05$       & $2{,}940{,}537$\\
+1 & $1.964287\times10^{-2}$ & $5.89$         & $58{,}929$\\
+2 & $1.771401\times10^{-4}$ & $5.31\times10^{-2}$ & $531$\\
+3 & $9.466404\times10^{-7}$ & $2.84\times10^{-4}$ & $2.84$\\
+4 & $3.319881\times10^{-9}$ & $9.96\times10^{-7}$ & $9.96\times10^{-3}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+With $Q=300$ fixed bases, there is only
+\begin{equation}
+  1-\bigl[\Pr(K=0)+\Pr(K=1)\bigr]^{300}
+  \approx 0.052
+  \label{eq:chance-two-transverse}
+\end{equation}
+chance of seeing even one configuration containing two or more transverse
+letters.  Per-shot sampling explores basis space much better, but even three-
+and four-transverse sectors remain poorly resolved.  Matching a \emph{specific}
+Pauli string is still rarer than merely observing $K$ transverse letters.
+
+\begin{warningbox}[The central tradeoff]
+A biased frame spends almost all shots on what we expect to matter.  If that
+expectation is wrong after TEM transforms the observable, inverse-probability
+weighting turns the mismatch into rare, enormous scores.
+\end{warningbox}
+
+%=============================================================================
+\section{Where TEM enters the variance problem}
+
+Let $\rho_{\mathrm{noisy}}$ be the output of the noisy circuit.  TEM constructs
+an approximate inverse-noise map $\M$ as a compressed MPO.  Its expectation
+value can be written in the Schr\"odinger or Heisenberg picture:
+\begin{equation}
+  \Tr\!\left[\M(\rho_{\mathrm{noisy}})O\right]
+  =\Tr\!\left[\rho_{\mathrm{noisy}}\M^\dagger(O)\right]
+  =\Tr(\rho_{\mathrm{noisy}}B),
+  \qquad B:=\M^\dagger(O).
+  \label{eq:tem-heisenberg}
+\end{equation}
+Each measurement outcome is scored as
+\begin{equation}
+  \xi_k=\Tr(D_k B),
+  \qquad
+  \bar O_{\mathrm{TEM}}=\frac{1}{S}\sum_{k=1}^S\xi_k.
+  \label{eq:tem-score}
+\end{equation}
+
+There are two logically separate error sources:
+\begin{align}
+  \text{map/compression bias:}\quad
+  &\Tr(\rho_{\mathrm{noisy}}B)-\Tr(\rho_{\mathrm{ideal}}O),
+  \label{eq:map-bias}\\
+  \text{sampling fluctuation:}\quad
+  &\bar O_{\mathrm{TEM}}-\Tr(\rho_{\mathrm{noisy}}B).
+  \label{eq:sampling-fluctuation}
+\end{align}
+The deterministic contraction $\Tr(\rho_{\mathrm{noisy}}B)$ diagnoses the
+first.  The distribution of $\xi_k$ diagnoses the second.
+
+The original observable $O=Z^{\otimes10}$ is aligned with the paper frame.
+The transformed observable $B=\M^\dagger(O)$ need not be.  Unitary rotations
+and inverse-noise propagation spread its Pauli content into $X/Y$ sectors.
+Small coefficients in rare sectors can dominate the second moment because
+they are multiplied by powers of $1/p_X$ or $1/p_Y$.
+
+This also explains why our exploratory per-step frame tuning helped: it
+adapted the basis probabilities to the actual $B$ at that time step.  It was
+not part of the fixed-frame protocol stated in the Fig.~3 caption, so we
+removed it from the strict reproduction.
+
+%=============================================================================
+\section{Two different sampling protocols}
+\label{sec:protocols}
+
+The two protocols use the same nominal shot count $S=QM$ but are different
+random experiments.
+
+\subsection{Protocol A: one fixed basis string per group}
+
+For each $q=1,\ldots,Q$, draw one ten-qubit basis string $A_q$ and hold it
+fixed for $M$ repeated outcome shots.  The estimator is
+\begin{equation}
+  \bar\xi
+  =\frac{1}{Q}\sum_{q=1}^Q\bar\xi_q,
+  \qquad
+  \bar\xi_q=\frac{1}{M}\sum_{m=1}^M\xi_{q,m}.
+  \label{eq:grouped-mean}
+\end{equation}
+There are only $Q$ independent basis draws.  Increasing $M$ reduces outcome
+noise conditional on each chosen basis but does not explore new bases.
+
+For a genuine two-level design, Eq.~(B.3) of the paper is
+\begin{equation}
+  \widehat\Delta_{B.3}^{,2}
+  =\frac{1}{(QM)^2}\sum_{q=1}^Q\sum_{m=1}^M
+    (\xi_{q,m}-\bar\xi_q)^2
+  +\frac{1}{Q^2}\sum_{q=1}^Q(\bar\xi_q-\bar\xi)^2.
+  \label{eq:B3}
+\end{equation}
+It separates within-basis outcome variation from between-basis variation.
+
+\subsection{Protocol B: a fresh local basis for every shot}
+
+Redraw every local basis on every one of the $S=QM$ shots.  The $Q\times M$
+array is then only a storage/batching choice.  The natural i.i.d. standard
+error is Eq.~(B.1):
+\begin{equation}
+  \widehat\Delta_{B.1}^{,2}
+  =\frac{1}{S^2}\sum_{s=1}^S(\xi_s-\bar\xi)^2.
+  \label{eq:B1}
+\end{equation}
+
+If i.i.d. shots are artificially divided into $Q$ groups and
+Eq.~\eqref{eq:B3} is applied anyway, the between-group term counts ordinary
+shot noise a second time.  Let $\Var(\xi_s)=\sigma^2$.  Then
+\begin{align}
+  \E\!\left[\text{within term of Eq.~\eqref{eq:B3}}\right]
+  &=\frac{M-1}{QM^2}\sigma^2,
+  \label{eq:iid-within}\\
+  \E\!\left[\text{between term of Eq.~\eqref{eq:B3}}\right]
+  &=\frac{Q-1}{Q^2M}\sigma^2.
+  \label{eq:iid-between}
+\end{align}
+For large $Q$ and $M$, both approach $\sigma^2/(QM)$, so
+\begin{equation}
+  \widehat\Delta_{B.3}
+  \approx\sqrt{2}\,\widehat\Delta_{B.1}
+  \qquad\text{for arbitrarily grouped i.i.d. data.}
+  \label{eq:sqrt-two}
+\end{equation}
+In our per-shot result, the observed ratio
+$\widehat\Delta_{B.3}/\widehat\Delta_{B.1}$ ranges from $1.395$ to $1.444$,
+with median $1.413$.
+
+\begin{warningbox}[Current implementation issue]
+The per-shot mode in \code{reproduce\_fig3\_full.py} saves the correct flat
+i.i.d. error as \code{tem\_flat\_iid\_error}, but the headline
+\code{tem\_error} and plot still use Eq.~\eqref{eq:B3}.  This is conservative
+by roughly $\sqrt{2}$, but it is the wrong primary estimator for per-shot
+sampling.
+\end{warningbox}
+
+%=============================================================================
+\section{What the paper specifies, and what remains ambiguous}
+
+The paper is clear about the following points:
+\begin{itemize}
+\item Appendix~A defines the random $X/Y/Z$ projective POVM and the duals in
+      Eq.~\eqref{eq:dual}.
+\item Appendix~B first assumes i.i.d. measurement outcomes and derives
+      Eq.~(B.1), reproduced here as Eq.~\eqref{eq:B1}.
+\item Appendix~B then introduces $Q$ circuits and $M$ shots for an additional
+      circuit-level random variable, using PEC as the example, and derives
+      Eq.~(B.3), reproduced here as Eq.~\eqref{eq:B3}.
+\item The Fig.~3 caption states that TEM uses $300$ circuits, $10{,}000$ shots
+      per circuit, the frame in Eq.~\eqref{eq:paper-frame}, Eq.~(B.3) error
+      bars, and a maximum MPO bond dimension of $400$.
+\end{itemize}
+
+The caption does not explicitly state when the local bases are refreshed.
+Two readings are therefore possible:
+
+\begin{center}
+\begin{tabularx}{\linewidth}{>{\bfseries}p{32mm}C{27mm}C{25mm}Y}
+\toprule
+Reading & independent basis draws & natural error & consequence\\
+\midrule
+One basis string per circuit
+& $Q=300$ & B.3
+& Literal circuit grouping, but extremely sparse basis coverage.\\
+Fresh bases per shot
+& $QM=3\times10^6$ & B.1
+& Matches the i.i.d. IC-POVM description; B.3 needs another genuine
+  $q$-level random variable.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Our view is that the paper's TEM construction is sound and well motivated,
+but the published description is not detailed enough for a bit-for-bit Monte
+Carlo reproduction of Fig.~3.  In particular, it does not identify the basis
+refresh cadence, random seed, or whether some measurement randomness was
+analytically averaged.
+
+The square-root overhead argument in Sec.~IV and Appendix~K is also an
+average or ``typical observable'' statement.  It explains why TEM can beat
+PEC, but it is not a universal guarantee for every observable, frame, and
+depth.  A strongly biased frame can introduce an importance-sampling penalty
+that is separate from the inverse-noise amplification captured by the leading
+MPO singular value.
+
+\begin{takeaway}[Fair conclusion about the paper]
+Our discrepancy does not prove that the published Fig.~3 is wrong.  It shows
+that the available description is insufficient to determine which sampling
+design, conditioning, and variance evaluation produced the plotted points.
+A faithful reproduction must state its assumptions and report sensitivity to
+them.
+\end{takeaway}
+
+%=============================================================================
+\section{What we tried}
+
+\begin{longtable}{@{}p{27mm}p{52mm}p{71mm}@{}}
+\toprule
+\textbf{Stage} & \textbf{What we did} & \textbf{What it taught us}\\
+\midrule
+\endhead
+Original small sweep
+& Used the paper frame with the early MPO/TEM implementation.
+& The mitigated mean could be accurate while sampled and contracted variance
+  estimates disagreed.\\
+\addlinespace
+Exact-moment and Pauli-weight diagnostics
+& Contracted first and second moments rather than relying only on sampled
+  error bars.
+& High-transverse Pauli sectors can dominate variance even when their
+  coefficients are small.\\
+\addlinespace
+Per-step frame tuning
+& Adapted basis probabilities using the transformed observable $B$.
+& Variance became manageable, but the protocol no longer matched the paper's
+  fixed frame.\\
+\addlinespace
+Full fixed-basis run
+& Ran $20$ steps with $\chi=400$, $Q=300$ bases, and $M=10{,}000$ outcomes per
+  fixed basis (cluster job 1539302).
+& The result resembled Fig.~3 at many steps, but showed spikes and had only
+  $300$ independent basis draws.\\
+\addlinespace
+Full per-shot run
+& Redrew each local basis on every shot and saved detailed metadata (cluster
+  job 1686057).
+& It exposed far larger fluctuations.  Three million basis draws still do not
+  resolve the late-time tail.\\
+\bottomrule
+\end{longtable}
+
+The latest result records basis-weight histograms, exact configuration counts,
+per-group means and sums of squares, separate within/between B.3 components,
+flat-i.i.d. errors, deterministic TEM contractions, bond dimensions, timings,
+software versions, seeds, and the source commit.  This makes the sampling
+behavior auditable after the run.
+
+%=============================================================================
+\section{What the two 20-step runs show}
+
+The following graph compares the reported TEM standard errors.  The green
+curve is the fixed-basis Eq.~(B.3) run.  The red curve is Eq.~(B.3) applied to
+the per-shot data.  The orange curve is the correct flat-i.i.d. Eq.~(B.1)
+estimate from the same per-shot samples.
+
+\begin{center}
+\begin{tikzpicture}
+\begin{semilogyaxis}[
+  width=0.96\linewidth,
+  height=70mm,
+  xmin=1,xmax=20,
+  ymin=1e-4,ymax=1e3,
+  xlabel={Trotter step},
+  ylabel={reported TEM standard error},
+  grid=major,
+  legend style={at={(0.5,1.02)},anchor=south,legend columns=3,
+                draw=none,font=\small},
+  tick label style={font=\small},
+]
+\addplot+[color=green,mark=*,mark size=1.4pt,thick] coordinates {
+ (1,0.0011154) (2,0.0016515) (3,0.0082560) (4,0.0031356)
+ (5,0.0045248) (6,0.8394350) (7,0.0083072) (8,0.0125075)
+ (9,0.4987341) (10,0.0238610) (11,0.0410564) (12,0.0594477)
+ (13,0.0722820) (14,0.1336305) (15,0.1872560) (16,0.2170676)
+ (17,0.5016325) (18,0.5693913) (19,1.0797734) (20,0.8404357)
+};
+\addlegendentry{fixed basis, B.3}
+\addplot+[color=red,mark=*,mark size=1.4pt,thick] coordinates {
+ (1,0.0011493) (2,0.0454553) (3,1.4225703) (4,0.0860104)
+ (5,0.3892251) (6,1.3210636) (7,0.2770966) (8,0.5757751)
+ (9,5.9478916) (10,0.5399051) (11,3.7693072) (12,6.7371453)
+ (13,25.2049723) (14,2.5130989) (15,19.9697990) (16,80.1865017)
+ (17,24.2663263) (18,140.4063927) (19,177.9998866) (20,452.7703730)
+};
+\addlegendentry{per shot, B.3}
+\addplot+[color=orange,mark=*,mark size=1.4pt,thick] coordinates {
+ (1,0.0007958) (2,0.0319980) (3,1.0067454) (4,0.0602082)
+ (5,0.2746640) (6,0.9348552) (7,0.1986130) (8,0.4018134)
+ (9,4.1998676) (10,0.3842851) (11,2.6764808) (12,4.7317307)
+ (13,17.8384166) (14,1.7829127) (15,14.2549570) (16,56.6590609)
+ (17,17.1934587) (18,99.4027156) (19,125.8110112) (20,320.7441209)
+};
+\addlegendentry{per shot, i.i.d. B.1}
+\end{semilogyaxis}
+\end{tikzpicture}
+\end{center}
+
+Selected values make the distinction between deterministic map accuracy and
+sampling fluctuation explicit:
+
+\begin{center}
+\small
+\begin{tabular}{ccccc}
+\toprule
+step & exact & deterministic TEM & fixed-basis sample & per-shot sample\\
+\midrule
+1  & $0.0021$ & $0.0021$ & $0.0023\pm0.0011$ & $0.0025\pm0.0011$\\
+3  & $0.8363$ & $0.8220$ & $0.8317\pm0.0083$ & $1.8164\pm1.4226$\\
+6  & $0.7661$ & $0.7518$ & $0.3525\pm0.8394$ & $1.9813\pm1.3211$\\
+9  & $0.7036$ & $0.6667$ & $0.4696\pm0.4987$ & $-1.9888\pm5.9479$\\
+12 & $0.7081$ & $0.6218$ & $0.6525\pm0.0594$ & $-0.7841\pm6.7371$\\
+15 & $0.5854$ & $0.5299$ & $0.6017\pm0.1873$ & $-34.4840\pm19.9698$\\
+20 & $0.1571$ & $0.1151$ & $0.8263\pm0.8404$ & $-454.9903\pm452.7704$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The deterministic TEM column is generally close to the exact dynamics.  The
+catastrophic per-shot values are therefore not the expectation predicted by
+the MPO; they are finite-sample fluctuations of a high-variance score.  The
+growing deterministic discrepancy at later times is a separate compression
+question that should be studied through bond-dimension convergence.
+
+%=============================================================================
+\section{Why neither run gives the final variance answer}
+
+The fixed-basis and per-shot experiments fail in opposite directions:
+
+\begin{center}
+\begin{tabularx}{\linewidth}{>{\bfseries}p{27mm}YYY}
+\toprule
+Protocol & strength & failure mode & meaning of one-run error bar\\
+\midrule
+$Q$ fixed bases
+& many outcomes for each chosen basis
+& almost no coverage of multi-transverse sectors
+& conditional on a tiny, potentially unrepresentative basis sample\\
+Per-shot bases
+& much better exploration of basis space
+& specific three- and four-transverse terms can remain unseen
+& observed i.i.d. spread, not proof that the mathematical tail is resolved\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+A useful hierarchy of diagnostics is:
+\begin{enumerate}
+\item \textbf{Deterministic mean.}  Compute
+      $\Tr(\rho_{\mathrm{noisy}}B)$.  This isolates MPO construction and
+      compression from measurement sampling.
+\item \textbf{Exact contracted second moment.}  Compute
+      \begin{equation}
+        \E[\xi^2]
+        =\sum_k \Tr(\rho_{\mathrm{noisy}}\Pi_k)
+                  \bigl[\Tr(D_kB)\bigr]^2
+        \label{eq:exact-second-moment}
+      \end{equation}
+      by tensor-network contraction, without Monte Carlo sampling.
+\item \textbf{Repeated complete experiments.}  Use many independent random
+      seeds and compare the empirical distribution of means and error bars
+      with Eq.~\eqref{eq:exact-second-moment}.
+\item \textbf{One-run empirical error.}  Trust it only after the previous
+      levels show that the tail relevant at the chosen shot count is resolved.
+\end{enumerate}
+
+Our earlier pipeline computed Level~2 for a related implementation and found
+enormous paper-frame variance.  The current full reproduction saves enough
+metadata for Level~4, but does not yet contract Eq.~\eqref{eq:exact-second-moment}
+for the current $20$-step implementation.  That missing cross-check is the
+main reason not to overinterpret either run.
+
+\begin{warningbox}[A rare event can make the error bar larger]
+This is not a bug.  If the old run missed the rare event, its variance estimate
+was too small.  However, seeing only a few rare events may still be insufficient
+to characterize an even rarer tail.  Convergence must be demonstrated rather
+than inferred from one run.
+\end{warningbox}
+
+%=============================================================================
+\section{Paper versus our implementation}
+
+\begin{longtable}{@{}p{27mm}p{36mm}p{48mm}p{34mm}@{}}
+\toprule
+\textbf{Component} & \textbf{Paper} & \textbf{Our reproduction} & \textbf{Assessment}\\
+\midrule
+\endhead
+TFIM circuit and noise
+& Fig.~3 parameters and Appendix~O rates
+& Same circuit, layer ordering, rates, and reported $\gamma_{\mathrm{PEC}}$
+& High confidence\\
+TEM map
+& Middle-out MPO, randomized SVD, $\chi\le400$
+& Same logical construction, cached layer MPOs, $\chi=400$
+& High confidence, subject to convergence\\
+Observable
+& $Z^{\otimes10}$ parity
+& $Z^{\otimes10}$ parity
+& Matched\\
+Biased frame
+& $(0.001,0.001,0.998)$
+& Same probabilities
+& Matched\\
+Basis refresh
+& Not explicit enough for exact reproduction
+& Both fixed-basis and per-shot modes implemented
+& Open ambiguity\\
+Error formula
+& Eq.~(B.3) in Fig.~3
+& B.3 headline for both modes; B.1 also saved for per-shot
+& Per-shot headline should use B.1\\
+Variance validation
+& Fig.~3 dots follow theoretical trend
+& Strong protocol-dependent disagreement
+& Needs exact moment and repeated seeds\\
+PEC
+& Shown for comparison
+& Omitted by user choice
+& Does not change the TEM mean\\
+\bottomrule
+\end{longtable}
+
+We do not currently think the tensor-network map is the primary source of the
+variance discrepancy.  The deterministic TEM contraction, ideal dynamics,
+noisy dynamics, layer overheads, and bond dimensions behave consistently.
+The unresolved question is how the published simulation handles the
+biased-frame tail while producing smooth Fig.~3 error bars.
+
+Plausible explanations include:
+\begin{itemize}
+\item the authors refreshed bases at a different cadence than the caption
+      suggests;
+\item some measurement randomness was analytically averaged rather than
+      sampled;
+\item an operator convention or circuit/noise-ordering difference produces
+      less transverse weight in $B$;
+\item the displayed seed happened to avoid visible anomalies while the
+      empirical variance did not reveal unseen tail mass; or
+\item the overhead dots use a protocol-specific normalization that is not
+      completely documented.
+\end{itemize}
+Without the original Fig.~3 code or clarification from the authors, selecting
+one explanation would be speculation.
+
+%=============================================================================
+\section{Open implementation work}
+\label{sec:open-work}
+
+The following order separates statistical correctness from paper matching and
+performance optimization.
+
+\begin{longtable}{@{}C{15mm}p{48mm}p{49mm}p{35mm}@{}}
+\toprule
+\textbf{Priority} & \textbf{Change} & \textbf{Why it matters} & \textbf{Acceptance test}\\
+\midrule
+\endhead
+P0
+& Use B.1/Welford error for per-shot mode; reserve B.3 for genuine group-level
+  randomness.
+& Removes the current approximately $\sqrt2$ double counting.
+& Per-shot B.1 matches direct sample variance divided by $S$.\\
+\addlinespace
+P0
+& Contract $\E[\xi^2]$ for the current full implementation at selected steps.
+& Reveals unseen tail mass without waiting for astronomically rare events.
+& Exact first moment matches deterministic TEM; second moment is nonnegative.\\
+\addlinespace
+P0
+& Report frame variance separately from TEM/noise amplification.
+& Prevents a biased-POVM penalty from being mislabeled as inverse-noise
+  overhead.
+& Publish direct-$Z$, raw-IC, and TEM variances side by side.\\
+\addlinespace
+P1
+& Run multiple independent seeds and cumulative-shot convergence.
+& One heavy-tailed run is not representative.
+& Means and quantiles stabilize with increasing $S$.\\
+\addlinespace
+P1
+& Save diagnostics based on $B=\M^\dagger(O)$.
+& The original $O$ does not describe what the sampler scores.
+& Pauli-weight and frame-risk summaries stored per step.\\
+\addlinespace
+P1
+& Implement probability-floored adaptive or stratified frames.
+& Controls large inverse weights while preserving exact reweighting.
+& Lower exact variance with an unchanged deterministic mean.\\
+\addlinespace
+P2
+& Add an explicit paper-protocol switch and provenance report.
+& Makes all sampling assumptions auditable.
+& Every plot states refresh cadence, estimator, seed, and denominator.\\
+\addlinespace
+P2
+& Ask the authors for Fig.~3 sampling cadence, code, and seed.
+& This is the only direct way to settle the publication ambiguity.
+& Documented answer or source comparison.\\
+\addlinespace
+P3
+& Optimize conditional-moment contractions and reuse environments.
+& Makes exact variance checks practical at every step.
+& Runtime and peak-memory benchmark.\\
+\bottomrule
+\end{longtable}
+
+\begin{takeaway}[Recommended next experiment]
+Do not launch another full $20$-step, $3$-million-shot job first.  Implement
+the correct per-shot B.1 error and the exact second-moment contraction for
+steps $1,2,3,6,9,12$.  Then compare three measurement designs: the paper
+frame, a probability-floored adaptive frame derived from $B$, and a stratified
+basis design.  This will reveal whether more shots can solve the problem or
+whether the frame itself must change.
+\end{takeaway}
+
+For a strict Fig.~3 reproduction, keep the paper frame and report both
+plausible refresh protocols.  For a robust TEM implementation, optimize the
+frame for the transformed observable and demonstrate convergence of the
+second moment.
+
+%=============================================================================
+\section{Conclusion}
+
+The apparent contradiction disappears when three objects are kept separate:
+\begin{equation}
+  \boxed{
+  \text{map accuracy}
+  \quad\neq\quad
+  \text{sampling design}
+  \quad\neq\quad
+  \text{finite-data variance estimate}.}
+  \label{eq:three-way-separation}
+\end{equation}
+TEM can produce the right deterministic value while the selected measurement
+frame makes that value statistically inaccessible at the chosen shot budget.
+
+For every future result, ask in this order:
+\begin{enumerate}
+\item What is $B=\M^\dagger(O)$?  The sampler sees $B$, not only $O$.
+\item How often is each local basis drawn?  Small probabilities create large
+      reciprocal weights.
+\item How many \emph{independent basis draws} were made?  Repeating outcomes in
+      one fixed basis does not explore basis space.
+\item Does the variance formula match the design?  Use B.1 for i.i.d. shots
+      and B.3 only for genuine group-level randomness.
+\item Was the unseen tail checked through an exact second moment or repeated
+      complete experiments?
+\end{enumerate}
+Once these answers are explicit, the variance story is ordinary importance
+sampling rather than a mystery.  The remaining scientific question is
+quantitative: which frame and sampling design estimate $B$ most efficiently
+while preserving an unbiased result?
+
+%=============================================================================
+\appendix
+\section{Files and run evidence used in this note}
+
+\begin{itemize}
+\item Paper: \code{papers/2307.11740v2-2.pdf}.
+\item Current reproduction: \code{reproduce\_fig3\_full.py}.
+\item Earlier variance diagnostics: \code{b3\_protocol.py},
+      \code{run\_b3\_study.py}, and \code{pauli\_weight.py}.
+\item Fixed-basis result: cluster job 1539302,\\
+      \path{output/data/figure3_t20_fixed_basis_job1539302.npz}.
+\item Per-shot result: cluster job 1686057,\\
+      \path{output/data/figure3_t20_per_shot_job1686057.npz}.
+\end{itemize}
+This note does not claim access to the authors' original Fig.~3 implementation
+or unpublished random seed.
+
+\begin{thebibliography}{9}
+\bibitem{filippov2023}
+S.~Filippov, M.~Leahy, M.~A.~C.~Rossi, and G.~Garc\'ia-P\'erez,
+\emph{Scalable tensor-network error mitigation for near-term quantum
+computing}, arXiv:2307.11740v2 (2023).
+
+\bibitem{huang2020}
+H.-Y.~Huang, R.~Kueng, and J.~Preskill,
+\emph{Predicting many properties of a quantum system from very few
+measurements}, Nature Physics \textbf{16}, 1050--1057 (2020).
+
+\bibitem{hadfield2022}
+C.~Hadfield, S.~Bravyi, R.~Raymond, and A.~Mezzacapo,
+\emph{Measurements of quantum Hamiltonians with locally-biased classical
+shadows}, Communications in Mathematical Physics \textbf{391}, 951--967
+(2022).
+\end{thebibliography}
+
+\end{document}

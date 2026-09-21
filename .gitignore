@@ -30,3 +30,4 @@ papers/
 *.bbl
 *.blg
 cache/
+tmp/
