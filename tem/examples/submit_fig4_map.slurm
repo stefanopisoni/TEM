@@ -10,17 +10,30 @@
 # Fig. 4 through Appendix M's algorithm: build the mitigation map as a
 # standalone MPO at bond dimension 700, then apply it to the observable.
 #
-#   sbatch -p sim -t 2-00:00:00 --mem=500G -c 48 \
-#          --export=ALL,TEM_FIG4_DEPTHS=0:40:5 tem/examples/submit_fig4_map.slurm
-#   sbatch -p sim -t 4-00:00:00 --mem=500G -c 48 \
-#          --export=ALL,TEM_FIG4_DEPTHS=0:100:5 tem/examples/submit_fig4_map.slurm
+#   dir=/nfs/users/stefano.pisoni/TEM_runs/fig4_map_L100
+#   a=$(sbatch --parsable -p sim -t 5-00:00:00 --mem=300G -c 48 \
+#          --export=ALL,TEM_FIG4_DEPTHS=0:100:5,TEM_FIG4_RUN_DIR=$dir \
+#          tem/examples/submit_fig4_map.slurm)
+#   sbatch -p sim -t 5-00:00:00 --mem=300G -c 48 \
+#          --dependency=afternotok:$a --kill-on-invalid-dep=yes \
+#          --export=ALL,TEM_FIG4_DEPTHS=0:100:5,TEM_FIG4_RUN_DIR=$dir \
+#          tem/examples/submit_fig4_map.slurm
 #
-# TEM_FIG4_SVD selects the compression of the accumulating map: "rsvd" is
-# Appendix P's choice and the default here, "svd" is exact.  It is not a
-# detail -- measured on this circuit at n = 100, chi = 700, an exact SVD costs
-# about two hours per layer (three bond-2800 products, each compressed by a
-# 44800 x 2800 LAPACK SVD at every site), which is 8 days for depth 100.  The
-# paper's 63 hours are rsvd's.
+# The run is resumable.  After every depth its state -- the points, the shot
+# generator and M^dag itself, ~6 GB at chi = 700 -- is written to
+# ${STEM}.state.npz, and a job pointed at a directory that holds one continues
+# from it.  So two jobs sharing TEM_FIG4_RUN_DIR, the second chained with
+# afternotok, survive the partition's wall clock: the second takes over only if
+# the first is cut short, and is dropped if the first finishes.
+#
+# TEM_FIG4_SVD selects the compression of the accumulating map: "svd" (exact,
+# the default) or "rsvd" (Appendix P's choice).  Measured here at n = 100,
+# chi = 700, rsvd is the *slower* of the two -- 14980 s against 6627 s to
+# depth 5, because a max_bond of 700 out of a product bond of 2800 makes the
+# randomized range finder cover a quarter of the matrix -- and it lets
+# B = M^dag(O_L) pick up components exact SVD does not (bond 1 -> 126 by
+# depth 20).  Exact SVD runs at ~50 min per layer on hudayriat and ~100 on
+# lulu: 3.5 to 7 days for depth 100.
 #
 # Why the memory request is large.  quimb forms an MPO-MPO product in full
 # before compressing it, so applying a bond-4 factor to the bond-700 map
@@ -29,22 +42,20 @@
 # high-water mark (App. P).  Three such products per layer, plus the map
 # itself and the previous copy, is what the request has to cover.
 #
-# Partition and wall clock are deliberately left to the command line: the
-# right values depend on the depth being run, and a job that dies at the wall
-# clock loses days.  Every depth is checkpointed to the .npz as it completes,
-# so a run that is cut short is still readable up to its last depth.
+# Partition and wall clock are left to the command line.  Every depth is also
+# written to ${STEM}.npz as it completes, so a run is readable while it goes.
 
 set -euo pipefail
 
 readonly TEM_REPO=/nfs/users/stefano.pisoni/TEM
 readonly TEM_ENV=/nfs/users/stefano.pisoni/.venvs/tem
 readonly TEM_RUN_ROOT=/nfs/users/stefano.pisoni/TEM_runs
-readonly RUN_DIR="${TEM_RUN_ROOT}/fig4_map_${SLURM_JOB_ID}"
+readonly RUN_DIR="${TEM_FIG4_RUN_DIR:-${TEM_RUN_ROOT}/fig4_map_${SLURM_JOB_ID}}"
 readonly STEM="${RUN_DIR}/fig4_map"
 readonly DEPTHS="${TEM_FIG4_DEPTHS:-0:100:10}"
 readonly CHI="${TEM_FIG4_CHI:-700}"
 readonly NQUBITS="${TEM_FIG4_N:-100}"
-readonly SVD="${TEM_FIG4_SVD:-rsvd}"
+readonly SVD="${TEM_FIG4_SVD:-svd}"
 
 mkdir -p "${RUN_DIR}"
 
@@ -72,7 +83,8 @@ printf '\n=== run ===\n'
 srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK}" \
     "${TEM_ENV}/bin/python" -m tem.examples.fig4 --run --route map --no-zne \
     --svd-method "${SVD}" \
-    --n "${NQUBITS}" --chi "${CHI}" --depths "${DEPTHS}" --stem "${STEM}"
+    --n "${NQUBITS}" --chi "${CHI}" --depths "${DEPTHS}" --stem "${STEM}" \
+    --state "${STEM}.state.npz"
 
 # The closed form is exact for this circuit, so the map's truncation error is
 # directly measurable rather than inferred: report it instead of asserting a
