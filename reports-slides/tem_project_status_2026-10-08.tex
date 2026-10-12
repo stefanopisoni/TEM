@@ -1,0 +1,508 @@
+\documentclass[10.5pt]{article}
+
+\usepackage[a4paper, margin=2.1cm]{geometry}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath, amssymb}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[most]{tcolorbox}
+\usepackage[colorlinks=true, linkcolor=blue!50!black,
+            urlcolor=blue!50!black, citecolor=blue!50!black]{hyperref}
+
+\definecolor{cAccent}{HTML}{1f4e79}
+\definecolor{cWarn}{HTML}{a8322d}
+\definecolor{cOk}{HTML}{2a7a2a}
+\definecolor{cOpen}{HTML}{9a6700}
+\definecolor{cBg}{HTML}{f4f6f9}
+
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\ok}{\textcolor{cOk}{\textbf{done}}}
+\newcommand{\partl}{\textcolor{cOpen}{\textbf{partial}}}
+\newcommand{\open}{\textcolor{cWarn}{\textbf{open}}}
+\newcommand{\gpec}{\gamma_{\mathrm{PEC}}}
+
+\newtcolorbox{keybox}[1][]{colback=cBg, colframe=cAccent, boxrule=0.6pt,
+  arc=2pt, left=6pt, right=6pt, top=4pt, bottom=4pt,
+  fonttitle=\bfseries\small, title={#1}}
+\newtcolorbox{warnbox}[1][]{colback=red!3, colframe=cWarn, boxrule=0.6pt,
+  arc=2pt, left=6pt, right=6pt, top=4pt, bottom=4pt,
+  fonttitle=\bfseries\small, title={#1}}
+
+\setlist{itemsep=2pt, topsep=3pt}
+\captionsetup{font=small, labelfont=bf}
+\renewcommand{\arraystretch}{1.12}
+\emergencystretch=2em
+
+\title{\textbf{Tensor-Network Error Mitigation}\\[1mm]
+       \large Project status, 8 October 2026}
+\author{Stefano Pisoni}
+\date{\code{main} at \code{f594ddf}\quad$\cdot$\quad reproducing Filippov
+\emph{et al.}, \href{https://arxiv.org/abs/2307.11740}{arXiv:2307.11740}}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{keybox}[In one paragraph]
+Both numerical experiments of the paper are reproduced with our own package,
+\code{tem/}. \textbf{Fig.~4} (100-qubit Clifford circuit) is complete to depth
+100 by the observable route, which agrees with an exact closed form to
+$10^{-11}$, and complete to \textbf{depth 65 of 100} by the paper's own
+standalone-map algorithm at bond 700: that run hit its 5-day wall-clock limit,
+and depths 70--100 still need to be run. Its truncation error \emph{saturates}
+below $10^{-2}$ instead of growing with depth. \textbf{Fig.~3} (10-qubit TFIM)
+reproduces the dynamics. The overhead the paper reports with Eq.~(B.3)
+understates the exact contracted overhead by up to $5\times10^{11}$. The
+20-step runs also lose 10\% of the noisy state's trace at $\chi=400$, so their
+late steps are truncation-limited. Nothing is running on the cluster.
+\end{keybox}
+
+\section{At a glance}
+
+\begin{table}[H]
+\small
+\begin{tabularx}{\linewidth}{@{}p{3.5cm}p{1.3cm}X@{}}
+\toprule
+\textbf{Workstream} & \textbf{State} & \textbf{Headline} \\
+\midrule
+\code{tem/} package & \ok &
+  Merged to \code{main}. 16 modules, PTM-native, no \code{qibo}. 10 test
+  modules / 300 checks, all passing on 8 Oct; \code{test\_dense} checks the
+  package against approximation-free dense arithmetic. \\
+Fig.~3 dynamics ($n{=}10$) & \ok &
+  Period-3 revival reproduced; TEM recovers the exact value (0.822 vs 0.836
+  at step 3) where the noisy value is 0.305. \\
+Fig.~3 overhead & \ok\ (finding) &
+  Eq.~(B.3) samples only $Q{=}300$ bases. It misses the transverse-weight
+  tail of $B=\mathcal M^\dagger(O)$, so the reported overhead
+  ($\approx\!\sqrt{\gpec}$) understates the exact one by
+  $4\!\times\!10^{5}$ at step 2, rising to $5\!\times\!10^{11}$ at step 20. \\
+Fig.~3, 20 steps & \partl &
+  Both package runs completed. Every step is flagged: $\mathrm{Tr}\,\rho$
+  drifts to 0.898 at $\chi{=}400$, and the deterministic TEM value falls 10\%
+  low by step 12. Needs a $\chi$-convergence check. \\
+Fig.~4, observable route & \ok &
+  Depth 100, $n{=}100$, 34 min / 182\,MB. $\gamma_{\mathrm{TEM}}$ equals the
+  closed form to $1.4\times10^{-11}$; $B$ never leaves bond 1;
+  $\gamma_{\mathrm{TEM}}\simeq\sqrt{\gpec}$ at every depth. \\
+Fig.~4, standalone map (App.~M) & \partl &
+  $\chi{=}700$, exact SVD: depth 40 complete, depth 65 of 100 before the
+  timeout. Truncation saturates in $[3\!\times\!10^{-4},\,10^{-2}]$; TEM is
+  within shot noise (mean $0.83\sigma$). \\
+rsvd (App.~P) vs exact SVD & \ok\ (finding) &
+  Same $\gamma$, but slower here. Under rsvd, $B$'s bond grows
+  $1\to21\to126$ by depth 20; under exact SVD it stays 1. \\
+SSP noise learning & \partl &
+  Two-body marginals cannot identify a bond-$\chi$ SSP MPO for $\chi\ge2$;
+  three-body marginals can. The solver and the CPTP constraint are still
+  open. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% =========================================================================
+\section{The code}
+
+\paragraph{\code{tem/} (the live line).} This package was extracted from the
+research script and is now the only code we run. It carries every operator by
+its Pauli coefficients (the paper's PTM convention, Appendices C--E). SPL
+generators are exact real-diagonal MPOs, and their inverses are exact
+($\lambda\to-\lambda$). Modules: \code{basis, channels, circuit, observable,
+map, compress, povm, estimator, weights, b3, reference, diagnostics, sweep,
+paper, plot, stabiliser}. Three design points matter for the results below:
+\begin{itemize}
+\item \code{map} offers both routes to $B=\mathcal M^\dagger(O)$: applied
+  directly to the observable, or as a standalone MPO
+  (\code{MitigationMap.extend\_to}, Appendix~M). They cross-check each other.
+\item Compression is a \code{Plan} value per object kind (layer, noise, map,
+  state, observable), so the paper's Appendix-P scheme can be selected per run.
+  MPOs near the identity need \code{cutoff\,=\,0}: their sub-leading singular
+  values \emph{are} the noise signal, and a $10^{-12}$ relative cutoff
+  silently removed it.
+\item Every saved \code{.npz} carries a provenance record (commit, BLAS,
+  dtype, frame, protocol, compression) and per-point trust flags, so a
+  truncated point cannot pass for physics later.
+\end{itemize}
+
+\paragraph{Other code in the repository.} The root scripts
+(\code{test\_tem\_mpo\_SPL\_TN.py}, \code{ptm.py}, \code{pauli\_weight.py},
+\code{b3\_protocol.py}) are kept as the regression oracle. Three package
+modules (\code{basis}, \code{weights}, \code{b3}) are still byte copies of
+these scripts. \code{tem\_library\_2/} is superseded: it builds a dense
+$4^n\times4^n$ map, and its \code{\_compress\_ptm} is incorrect. The fourth
+tree, \code{ssp\_learning/}, is independent of the others (\S\ref{sec:ssp}).
+
+% =========================================================================
+\section{Fig.~3 --- TFIM Trotter dynamics, 10 qubits}
+
+\paragraph{Setup, as in the paper.} The observable is $O=Z^{\otimes10}$. Each
+Trotter step applies $R_X(2h\,dt)$ on every qubit, then the even and odd
+$ZZ$ blocks, each built as cnot\,/\,$R_Z(-2J\,dt)$\,/\,cnot; $h=1$,
+$J=0.5236$, $dt=0.5$. Each step therefore has four noise-bearing cnot layers.
+The noise uses the paper's own Appendix-O rate tables (I and II, 111 rates
+each), transcribed verbatim. We get $\gpec=1.1837/1.1621$ against the quoted
+$1.183/1.162$. Further settings: bond $\chi=400$, biased IC-POVM
+$(p_x,p_y,p_z)=(0.001,0.001,0.998)$, and $Q=300$ basis configurations
+$\times\,M=10^4$ shots.
+
+\paragraph{What reproduces.} The dynamics do, including the period-3 revival
+and its amplitudes (Fig.~\ref{fig:fig3}, panels b1/b2). The TEM estimator
+recovers the exact value where the unmitigated one has decayed by more than
+two orders of magnitude.
+
+\paragraph{The overhead finding (central result of Sept.).} Eq.~(B.3) draws
+$Q=300$ basis configurations. With $p_x=p_y=10^{-3}$, essentially none of them
+carries two or more transverse letters. But $B$'s variance under this frame
+lives in exactly those strings, because each $x/y$ letter costs a factor
+$1/p=1000$. The reported overhead therefore tracks $\sqrt{\gpec^{\,t}}$, as in
+the paper's Fig.~3c, while the exact contracted overhead is astronomically
+larger (Table~\ref{tab:fig3}, panel c). At step 1, where $B$ has no transverse
+tail, the two agree to 0.2\%: the method is correct and only blind in a regime
+we can characterise.
+A frame tuned against $B$ ($p_x=p_y\approx0.16$) reduces the exact second
+moment $\mathbb E[\xi^2]$ at step 20 from $5.5\times10^{29}$ to
+$2.3\times10^{8}$.
+
+\begin{table}[H]
+\centering\small
+\caption{Package run 1758735 (fixed basis per 10\,000-shot group,
+$\chi=400$). \emph{det.\ TEM} is $\mathrm{Tr}[\rho_{\rm noisy}B]$ contracted
+without sampling; $\Omega$ is the measurement overhead.}
+\label{tab:fig3}
+\begin{tabular}{@{}rccccccrrr@{}}
+\toprule
+step & exact & noisy & det.\ TEM & sampled TEM & $\mathrm{Tr}\,\rho$ &
+$\text{exact}\times\mathrm{Tr}\,\rho$ & $\Omega_{\rm B.3}$ &
+$\Omega_{\rm exact}$ & $\sqrt{\gpec^{\,t}}$ \\
+\midrule
+ 1 & 0.0021 & 0.0016 & 0.0021 & $0.0023\pm0.0012$ & 1.000 & 0.0021 & 1.36 & 1.37 & 1.38\\
+ 3 & 0.8363 & 0.3050 & 0.8220 & $0.8300\pm0.0086$ & 0.986 & 0.8243 & 2.81 & $2.0\!\times\!10^{8}$ & 2.60\\
+ 6 & 0.7661 & 0.1037 & 0.7515 & $0.7803\pm0.0104$ & 0.961 & 0.7366 & 7.86 & $1.3\!\times\!10^{11}$ & 6.78\\
+ 9 & 0.7027 & 0.0339 & 0.6664 & $0.6961\pm0.0181$ & 0.944 & 0.6633 & 21.1 & $3.2\!\times\!10^{12}$ & 17.6\\
+12 & 0.6921 & 0.0116 & 0.6219 & $0.7262\pm0.0540$ & 0.925 & 0.6401 & 63.4 & $2.8\!\times\!10^{13}$ & 45.9\\
+15 & 0.5673 & 0.0036 & 0.5307 & $0.6268\pm0.2046$ & 0.906 & 0.5142 & 247 & $1.1\!\times\!10^{14}$ & 119\\
+18 & 0.4812 & 0.0011 & 0.4394 & $1.0424\pm0.5301$ & 0.901 & 0.4334 & 639 & $3.6\!\times\!10^{14}$ & 311\\
+20 & 0.1448 & 0.0002 & 0.1144 & $-0.419\pm1.097$ & 0.898 & 0.1300 & 1293 & $7.3\!\times\!10^{14}$ & 588\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{warnbox}[Open: the 20-step runs are truncation-limited]
+Both package runs (1758734 per-shot, 1758735 fixed-basis) completed their
+physics. Slurm marked them \textsc{failed} because of the run's own integrity
+check: $\max|\mathrm{Tr}\,\rho-1|=0.102$. The map and $B$ sit at the
+$\chi=400$ cap at every step. The lost trace is about as large as the TEM
+shortfall: exact$\,\times\,\mathrm{Tr}\,\rho$ gives 0.640 against 0.622 at
+step 12, and 0.433 against 0.439 at step 18. That makes state truncation the
+leading suspect, but a $\chi$-convergence check at a few steps is needed to
+settle it. Until then, read steps $\gtrsim10$ as qualitative. Both runs were
+collected and plotted on 21 Sept.\ (commit \code{d8014e1}).
+\end{warnbox}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{../output/pdf/fig3_pkg_jobs1758734_1758735_paper_style_comparison.pdf}
+\caption{Fig.~3 reproduction from the two package runs. (b1/b2) The
+deterministic TEM curve follows the exact dynamics; the sampled estimate
+inherits the protocol's variance, which explodes when bases are redrawn per
+shot. (c) Reported (Eq.~B.3) against exact contracted overhead.}
+\label{fig:fig3}
+\end{figure}
+
+% =========================================================================
+\section{Fig.~4 --- stabiliser circuit, 100 qubits}
+
+\paragraph{Setup, as in the paper.} The circuit is a brick-wall of cnot
+layers (alternating even/odd), interleaved with uniformly random single-qubit
+Cliffords. There is one SPL channel per \emph{unique} cnot layer, i.e.\ two
+bond-4 MPOs with 1191 rates each. The paper does not publish these rates, only
+their distribution (App.~O), so we draw our own and rescale them by one
+common factor, 1.128, to hit the stated $\bar\gamma_{\rm PEC}-1=9.1\times10^{-4}$.
+Panel (b) is the high-weight $O_L=U_LZ^{\otimes N}U_L^\dagger$; panel (c) is the
+weight-20 string, with a locally re-prepared stabilised input. Measurement is
+non-IC and aligned to each letter. Shots: $3\times10^5$.
+
+\begin{keybox}[Why this experiment is a test, not a demonstration]
+A Clifford layer maps a Pauli string to a Pauli string, and SPL noise is
+diagonal in the Pauli basis. Hence, exactly,
+\[
+  B=\mathcal M^\dagger(O_L)=\gamma\,O_L,\qquad
+  \gamma=\prod_l f_{P_l}^{-1},\qquad
+  \langle O_L\rangle_{\rm noisy}=1/\gamma .
+\]
+The Fig.~4d overhead \emph{is} $\gamma$. Every tensor-network number in this
+section is therefore scored against a closed form.
+\end{keybox}
+
+\subsection{Observable route: complete to depth 100}
+
+Job 1758446 took 34 min with a 182\,MB peak (13 min on a laptop). The paper
+quotes 63\,h and $\sim$100\,GB for the same experiment. The difference is
+structural: applied to the observable, $B$ of a Clifford circuit stays at bond
+1, whereas the observable-agnostic map needs bond 700. Accuracy:
+$|\gamma_{\rm TN}/\gamma_{\rm exact}-1|\le1.4\times10^{-11}$ and
+$\|B-\gamma O_L\|/|\gamma|\le5\times10^{-8}$ at every depth. A local rerun on a
+different BLAS and dtype agrees to $1.8\times10^{-11}$.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{../output/pdf/fig4_paper_L100_job1758446.pdf}
+\caption{Fig.~4 reproduced to depth 100 (observable route, with ZNE). TEM
+stays on the exact value 1 at every depth. ZNE (gains 1.0/1.2/1.6, 100
+bootstrap resamples) tracks it to depth $\sim$50 and then becomes unstable,
+as in the paper. (d) $\gamma_{\rm TEM}$ lies on $\sqrt{\gpec}$.}
+\label{fig:fig4obs}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\caption{Selected depths from job 1758446. $\gpec(100)=8918$.}
+\begin{tabular}{@{}r|cccc|ccc@{}}
+\toprule
+& \multicolumn{4}{c|}{high weight, $O_L$} & \multicolumn{3}{c}{weight 20, $O$} \\
+depth & noisy & TEM & $\gamma_{\rm TEM}$ & $\sqrt{\gpec}$ & noisy & TEM & $\gamma_{\rm TEM}$\\
+\midrule
+ 20 & 0.401 & $1.004\pm0.004$ & 2.50 & 2.48 & 0.484 & $0.998\pm0.003$ & 2.06\\
+ 40 & 0.164 & $1.006\pm0.011$ & 6.12 & 6.17 & 0.190 & $0.986\pm0.009$ & 5.20\\
+ 60 & 0.063 & $0.975\pm0.028$ & 15.4 & 15.3 & 0.081 & $1.008\pm0.023$ & 12.4\\
+ 80 & 0.024 & $0.911\pm0.071$ & 38.7 & 38.0 & 0.033 & $0.973\pm0.054$ & 29.8\\
+100 & 0.012 & $1.127\pm0.174$ & 95.1 & 94.4 & 0.009 & $0.736\pm0.144$ & 78.9\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent Write $\gamma_{\rm TEM}=\gpec^{\,f}$. The high-weight arm holds
+$f=0.498$--$0.505$ at every depth, which is the paper's
+$\gamma_{\rm TEM}=\sqrt{\gpec}$. The weight-20 arm climbs from 0.22 to 0.48 as
+its causal cone fills the register.
+
+\subsection{Standalone map (Appendix M) at the paper's bond dimension}
+
+This is the paper's algorithm: $\mathcal M^\dagger$ is built as an
+observable-agnostic MPO, at $\chi=700$, with ZNE switched off as requested. We
+used exact SVD (reason in \S\ref{sec:rsvd}). The map bond reaches 700 by
+layer 3 and stays there. Peak memory is 127\,GiB (Slurm MaxRSS), the same order as
+the paper's $\sim$100\,GB: quimb forms each bond-2800 MPO--MPO product in full
+before compressing it.
+
+\begin{itemize}
+\item \textbf{Job 1758714} (hudayriat, 29\,h): depth 40 complete,
+  $\approx$50\,min/layer in steady state. Slurm says \textsc{failed}, but only because the
+  integrity check tripped on the intentionally empty ZNE columns; that was
+  fixed in \code{eab502c}.
+\item \textbf{Job 1758959} (lulu, 300\,GB, 64 cores, 5 days on \code{sim}):
+  \textsc{timeout} at layer 68, with checkpoints through depth 65. The 5-day
+  limit was sized on the $\approx$50\,min/layer measured on hudayriat
+  ($\approx$83\,h projected). On lulu the same code averaged 99\,min/layer,
+  ranging from 54 to 183. The checkpoint stores the scored points, not the
+  map, so the run cannot be resumed from depth 65.
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{../output/pdf/fig4_map_L65_job1758959.pdf}
+\caption{Fig.~4 by the standalone map, depth 0--65 (job 1758959), exact,
+noisy and TEM only. Over the 26 non-trivial points, TEM deviates from the
+exact value 1 by $0.83\sigma$ on average (max $2.59\sigma$; 69\% within
+$1\sigma$, 88\% within $2\sigma$).}
+\end{figure}
+
+\begin{minipage}[t]{0.50\linewidth}
+\vspace{0pt}
+\includegraphics[width=\linewidth]{../output/pdf/fig4_map_L65_job1758959_truncation.pdf}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.47\linewidth}
+\vspace{2pt}
+\small
+\textbf{Truncation error saturates.}
+$|\gamma_{\rm TN}/\gamma_{\rm exact}-1|$, high / low weight:\\[2pt]
+\begin{tabular}{@{}rcc@{}}
+\toprule
+depth & high & low \\ \midrule
+10 & $3.7\!\times\!10^{-12}$ & $9.2\!\times\!10^{-14}$\\
+15 & $6.9\!\times\!10^{-7}$ & $5.4\!\times\!10^{-7}$\\
+20 & $1.3\!\times\!10^{-5}$ & $3.6\!\times\!10^{-6}$\\
+25 & $2.7\!\times\!10^{-4}$ & $3.0\!\times\!10^{-4}$\\
+30 & $2.8\!\times\!10^{-3}$ & $3.9\!\times\!10^{-3}$\\
+40 & $1.8\!\times\!10^{-3}$ & $2.7\!\times\!10^{-3}$\\
+50 & $5.9\!\times\!10^{-3}$ & $5.9\!\times\!10^{-3}$\\
+60 & $2.9\!\times\!10^{-3}$ & $9.6\!\times\!10^{-3}$\\
+65 & $3.5\!\times\!10^{-4}$ & $2.7\!\times\!10^{-3}$\\
+\bottomrule
+\end{tabular}
+\end{minipage}
+
+\medskip
+\noindent The error rises out of round-off between depths 10 and 30, then
+oscillates in $[3\times10^{-4},\,10^{-2}]$ with no upward trend over the next
+35 layers. It stays below one shot-noise $\sigma$ everywhere. This matches
+App.~J: the compression error is bounded by a power of the noise strength set
+by $\chi$, with no factor that compounds with depth. An early
+extrapolation from depths 15--30 alone predicted a breakdown near depth 40;
+depths 35--65 refute it. The two runs, on different nodes, give the same
+error through depth 40 to three significant figures, so the profile is
+deterministic.
+
+\subsection{Randomized SVD (Appendix P) against exact SVD}
+\label{sec:rsvd}
+
+\begin{table}[H]
+\centering\small
+\caption{Depth-20 rsvd run (1768197) against the exact-SVD run (1758714),
+high-weight arm. $D_B$ is the bond of $B=\mathcal M^\dagger(O_L)$.}
+\begin{tabular}{@{}r|ccc|ccc@{}}
+\toprule
+& \multicolumn{3}{c|}{rsvd} & \multicolumn{3}{c}{exact SVD} \\
+depth & $|\gamma_{\rm TN}/\gamma-1|$ & $D_B$ & residual
+      & $|\gamma_{\rm TN}/\gamma-1|$ & $D_B$ & residual \\
+\midrule
+10 & $4.2\!\times\!10^{-12}$ & 1   & $4.8\!\times\!10^{-8}$ & $3.7\!\times\!10^{-12}$ & 1 & $3.5\!\times\!10^{-8}$\\
+15 & $7.1\!\times\!10^{-7}$  & 21  & $1.6\!\times\!10^{-7}$ & $6.9\!\times\!10^{-7}$  & 1 & 0\\
+20 & $1.4\!\times\!10^{-5}$  & 126 & $1.9\!\times\!10^{-6}$ & $1.3\!\times\!10^{-5}$  & 1 & $1.7\!\times\!10^{-8}$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+\item \textbf{Not faster here.} At max bond 700 out of a product bond of
+  2800, the randomized range finder must cover a quarter of the matrix. Up to
+  depth 5 the cumulative time was 14\,980\,s under rsvd against 6\,627\,s under
+  exact SVD. The 1-day rsvd attempt (1758715) reached only layer 14 of 40.
+\item \textbf{Same scalar, different operator.} The two truncation errors
+  on $\gamma$ differ by at most 10\%. But under rsvd $B$ picks up off-target
+  components (bond $1\to21\to126$, residual rising $\sim\!40\times$), whereas
+  under exact SVD it stays a single Pauli string. The scalar we report is
+  unaffected. In an experiment, though, the estimator's variance depends on
+  all of $B$, so rsvd would inflate error bars in a way the scalar hides.
+\end{itemize}
+
+\subsection{Cost against the paper}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+& paper (App.~M/P) & ours, observable route & ours, standalone map \\
+\midrule
+bond of the TN object & 700 & 1 (exact) & 700 \\
+peak memory & $\sim$100\,GB & 182\,MB & 127\,GiB \\
+wall time, depth 100 & 63\,h & 34\,min & $\approx$83\,h (hudayriat) / $\approx$165\,h (lulu), projected \\
+error vs closed form & --- & $1.4\times10^{-11}$ & $\le10^{-2}$, saturated \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =========================================================================
+\section{SSP noise learning}
+\label{sec:ssp}
+
+This line, in \code{ssp\_learning/}, follows the June meeting notes. The task
+is to learn correlated \emph{support-sector-preserving} noise, or its inverse,
+as an MPO from the marginals an experiment can measure. Established facts:
+\begin{itemize}
+\item In an MPO, sector preservation is a strictly local constraint (one
+  $4\times4$ mask per core), and marginals are automatically CPTP.
+  Marginalising commutes exactly with inversion, so learning $\mathcal E$ and
+  learning $\mathcal E^{-1}$ are the same problem.
+\item \textbf{Two-body marginals cannot identify a bond-$\chi$ SSP MPO for
+  any $\chi\ge2$.} The Jacobian has $9(\chi-1)^2(N-2)$ blind directions, one
+  set per bulk core. ALS fits the two-body data to $10^{-9}$, yet the learned
+  inverse removes no noise.
+\item \textbf{Three-body marginals identify it exactly}, once the
+  parameter count respects the bond cap $\chi_k\le10^{\min(k,N-k)}$.
+\end{itemize}
+\textbf{Open:} the solver (one-site ALS is erratic; two-site DMRG with a
+spectral initialisation is needed), complete positivity (a small SDP), and the
+recommended alternative ansatz $\mathcal E=\exp(\sum_{i<j}G_{ij})$.
+
+% =========================================================================
+\section{Cluster job ledger (since 15 September)}
+
+\begin{table}[H]
+\centering\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{1.45cm}>{\raggedright\arraybackslash}p{3.5cm}>{\raggedright\arraybackslash}p{1.9cm}>{\raggedright\arraybackslash}p{2.1cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+job & what & node / limit & Slurm state & outcome \\
+\midrule
+1686057 & Fig.~3, 20 steps, per-shot (root script) & --- & completed &
+  collected, in the Sept.\ variance report \\
+1758443 & Fig.~4 observable, depth 100 & lulu & failed, 3 min &
+  numpy 64-dim limit in a searched contraction path; fixed with explicit
+  sweeps (\code{ae72363}) \\
+1758446 & Fig.~4 observable, depth 100 & lulu, 4\,h & completed, 34 min &
+  \textbf{the depth-100 figure} \\
+1758543, 1758712 & Fig.~4 map & sim & cancelled & bad timing estimate;
+  launcher ignored the SVD switch (fixed) \\
+1758714 & Fig.~4 map, depth 40, SVD & hudayriat, 2\,d & ``failed'', 29\,h &
+  \textbf{complete}; empty-ZNE check only \\
+1758715 & Fig.~4 map, depth 40, rsvd & rafiq, 1\,d & timeout & layer 14 of 40;
+  superseded by 1768197 \\
+1758734 & Fig.~3 package, per-shot & yas, 3\,d & ``failed'', 55\,h &
+  complete; trace-drift check (10\%) \\
+1758735 & Fig.~3 package, fixed-basis & yas, 3\,d & ``failed'', 30\,h &
+  complete; trace-drift check (10\%) \\
+1758956 & Fig.~4 map, depth 100 & long\_sim, 10\,d & cancelled & never started;
+  resubmitted as 1758959 \\
+1758959 & Fig.~4 map, depth 100, SVD & lulu, 5\,d & \textbf{timeout} &
+  \textbf{depth 65 of 100} \\
+1768197 & Fig.~4 map, depth 20, rsvd & rafiq, 2\,d & ``failed'', 35\,h &
+  complete; empty-ZNE check only \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\noindent All artefacts are in \code{output/data} and \code{output/pdf}. Six
+files from the 7 October collection are not yet committed:
+\code{fig4\_map\_L100\_job1758959\_partial.npz},
+\code{fig4\_map\_rsvd\_L20\_job1768197.npz} and four
+\code{fig4\_map\_L65\_job1758959*} figures.
+
+% =========================================================================
+\section{Open items, in recommended order}
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Finish the Fig.~4 standalone-map run to depth 100.} The run
+  cannot resume, so it must start from depth 0. Either
+  \begin{enumerate}[label=(\alph*)]
+  \item resubmit as is on \code{long\_sim} with 300\,GB and a 14-day limit
+    (the slowest node seen needs $\approx$7 days; \code{long\_sim} allows
+    30), or
+  \item first make the map checkpointable. At bond 700 the map is
+    $\approx$\,6\,GB on disk ($\approx98\times700^2\times16$ doubles); the 127\,GiB
+    peak is only the transient bond-2800 product. Saving it with each
+    depth checkpoint makes a timeout cost nothing.
+  \end{enumerate}
+  Option (b) is a small change and protects every later long run.
+\item \textbf{Fig.~3 $\chi$-convergence.} Rerun a few revival peaks (steps 9,
+  12, 18) at $\chi=600$--800 and check that $\mathrm{Tr}\,\rho\to1$ and that the
+  deterministic TEM value moves onto the exact one. The map in those runs also
+  used rsvd. Given the Fig.~4 result, one exact-SVD comparison is worthwhile.
+\item \textbf{Variance protocol (Fig.~3).} The exact contracted moments are
+  now computed at every step. Still to do, from the variance report: use the
+  i.i.d.\ Eq.~(B.1) error for per-shot runs, report frame variance separately
+  from inverse-noise amplification, and test a frame tuned against $B$
+  (probability-floored), not against $O$.
+\item \textbf{Ask the authors} for the Fig.~3 basis-refresh cadence and the
+  Fig.~4 rate tables, which the paper lists as available on request. These
+  are the two places where we can only match the paper's protocol, not its
+  exact inputs.
+\item \textbf{Housekeeping.} Commit the six new artefacts. Replace the byte
+  copies in \code{tem/} so that the root scripts can be retired. Update the
+  package README, which still says ``under construction''.
+\item \textbf{SSP learning.} Two-site DMRG solver, the CPTP SDP, and the
+  two-local generator ansatz.
+\item \textbf{Speed (optional).} A diagonal-noise fast path (apply SPL
+  elementwise, $\sim\!4\times$ fewer flops per site) and a bounded-memory
+  MPO--MPO product (e.g.\ zip-up compression instead of full
+  contraction). The latter would cut
+  the 127\,GiB peak, the main obstacle to running App.~M on smaller nodes.
+\end{enumerate}
+
+\end{document}
