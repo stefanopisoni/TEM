@@ -10,6 +10,8 @@ aware rather than absolute.
 
 Run:  python3 -m tem.tests.test_map_estimator
 """
+import io
+
 import numpy as np
 
 from tem import channels as ch
@@ -75,6 +77,25 @@ chk("extend in two jumps == one pass", dense(mm2.mpo), dense(mm.mpo))
 chk("extend_to is idempotent at the same depth",
     dense(tmap.MitigationMap(circ, PLAN, PTM).extend_to(circ.depth)
           .extend_to(circ.depth).mpo), dense(mm.mpo))
+half = tmap.MitigationMap(circ, PLAN, PTM).extend_to(circ.depth // 2)
+buf = io.BytesIO()
+np.savez(buf, **half.state())
+buf.seek(0)
+with np.load(buf, allow_pickle=False) as saved:
+    back = tmap.MitigationMap(circ, PLAN, PTM).restore(
+        {k: saved[k] for k in saved.files})
+chk("a checkpoint restores the map it was taken from",
+    dense(back.mpo), dense(half.mpo))
+chk("... with its depth and bond history",
+    [back.depth_built] + back.bond_history,
+    [half.depth_built] + half.bond_history)
+# Round-off, not bit for bit, in general: see MitigationMap.restore.
+chk("restored, then extended == one uninterrupted pass",
+    dense(back.extend_to(circ.depth).mpo), dense(mm.mpo), 1e-12)
+chk("an unbuilt map round-trips as unbuilt",
+    [tmap.MitigationMap(circ, PLAN, PTM)
+     .restore(tmap.MitigationMap(circ, PLAN, PTM).state()).mpo is None],
+    [True])
 chk("bond history recorded", [len(mm.bond_history) > 0], [True])
 chk("bond history is one entry per layer", [len(mm.bond_history)],
     [circ.depth])

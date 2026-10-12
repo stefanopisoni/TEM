@@ -10,15 +10,22 @@ dense arithmetic that knows nothing about it:
     by the standalone map of Appendix M, all three against the dense
     mitigation map;
   * the aligned measurement's unbiasedness by enumerating its outcomes.
+
+It also checks that a sweep killed mid-run and resumed from its state file
+returns what the uninterrupted sweep does.
 """
+import dataclasses
 import itertools
+import os
 import sys
+import tempfile
 
 import numpy as np
 
 from tem import map as _map, stabiliser as st
 from tem.basis import PTM
 from tem.compress import clifford_plan
+from tem.examples import fig4
 from tem.examples.fig4 import low_weight_observable
 from tem.tests import dense
 
@@ -215,6 +222,66 @@ chk_true("outcomes are +-1", set(np.unique(signs)) <= {-1, 1})
 collapsed = st.sample_signs([float(np.prod(f))], S, np.random.default_rng(0))
 chk("collapsing the layers into one Bernoulli agrees",
     abs(collapsed.mean() - signs.mean()) / sd, 0.0, 5.0)
+
+# --- a resumed sweep is the uninterrupted sweep ------------------------------------
+print("\nresuming the Fig. 4 sweep from its state file")
+
+
+class Killed(Exception):
+    pass
+
+
+def killed_at(n_calls):
+    """A checkpoint that dies on its n-th call, as a job at its wall clock does."""
+    calls = []
+
+    def checkpoint(_points):
+        calls.append(None)
+        if len(calls) == n_calls:
+            raise Killed
+    return checkpoint
+
+
+FROM_MAP = ("gamma_tn", "residual", "tem", "tem_sd", "overhead")
+for route in ("map", "observable"):
+    cfg = fig4.Fig4Config(n_qubits=6, depths=(0, 2, 4, 6), chi=64,
+                          n_shots=4000, route=route,
+                          with_zne=(route == "observable"))
+    whole, _ = fig4.run(cfg, verbose=False)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.npz")
+        try:
+            fig4.run(cfg, verbose=False, checkpoint=killed_at(3),
+                     state_path=path)
+        except Killed:
+            pass
+        # Killed while depth 4 was being checkpointed: its state is not on disk.
+        on_disk = sorted({p.depth for p in fig4.load_state(path, cfg)[0]})
+        chk_true(f"{route}: the killed run left depths 0 and 2 on disk",
+                 on_disk == [0, 2], f"{on_disk}")
+        resumed, _ = fig4.run(cfg, verbose=False, state_path=path)
+        a, b = fig4.to_arrays(whole), fig4.to_arrays(resumed)
+        # The shot stream and every closed form come back bit for bit; what is
+        # read off the restored map agrees to round-off (see MitigationMap.restore).
+        # That error is scaled by max(|value|, 1): a standard error that is
+        # zero up to round-off (every shot +1) has no relative error to speak of.
+        exact = [k for k in a if k not in ("seconds",) + FROM_MAP]
+        same = [k for k in exact
+                if np.array_equal(a[k], b[k], equal_nan=(k != "arm"))]
+        chk_true(f"{route}: shots and closed forms resume bit for bit",
+                 len(same) == len(exact),
+                 f"{len(same)}/{len(exact)} columns identical")
+        chk(f"{route}: map-derived columns resume to round-off",
+            max(float(np.max(np.abs(a[k] - b[k])
+                             / np.maximum(np.abs(a[k]), 1.0)))
+                for k in FROM_MAP), 0.0, 1e-12)
+        try:
+            fig4.load_state(path, dataclasses.replace(cfg, chi=32))
+            refused = False
+        except ValueError as e:
+            refused = "chi" in str(e)
+        chk_true(f"{route}: a state from another configuration is refused",
+                 refused)
 
 print("\n" + ("ALL PASS" if FAIL == 0 else f"{FAIL} FAILURES"))
 sys.exit(1 if FAIL else 0)

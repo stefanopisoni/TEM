@@ -188,6 +188,13 @@ a size where the standalone map is still affordable (n = 8, chi = 256): the
 map saturates the cap at depth 2 at ~25 s per layer, the observable route
 stays at bond 1 at milliseconds, and the two agree to 1e-13.
 
+The standalone map at the paper's scale is `--route map` (`submit_fig4_map.slurm`
+on the cluster): ~130 GB peak and 50-100 min per layer, so depth 100 outlasts a
+5-day partition. `--state FILE` makes it resumable -- after every depth the
+points, the shot generator and `M^dag` itself (~6 GB at bond 700) are written
+there, and a run started on an existing file continues from it, reproducing the
+uninterrupted run (shots bit for bit, map-derived values to round-off).
+
 Two truncation lessons came out of it, both now encoded in
 `compress.clifford_plan`. MPOs here must use `cutoff = 0`: `M^dag` and
 `Lambda^-1` sit within 1e-3 of the identity, so their non-leading singular

@@ -37,14 +37,17 @@ Both compute the same scalar, and because the closed form is known exactly the
 difference between them is not a matter of opinion -- it is the map's
 truncation error at bond 700, which is what Appendix N's convergence question
 is about.  Every depth is checkpointed as it completes, since the map route is
-measured in days.
+measured in days, and ``--state`` makes such a run resumable: the points, the
+shot generator and M^dag itself are written after every depth, and a run
+started on an existing state file continues where that one stopped.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import Tuple
 
 import numpy as np
@@ -153,7 +156,8 @@ class Point:
 ARMS = ("high", "low")
 
 
-def run(cfg: Fig4Config, rep=PTM, verbose=True, checkpoint=None):
+def run(cfg: Fig4Config, rep=PTM, verbose=True, checkpoint=None,
+        state_path=None):
     """The whole experiment: both observables, every depth, both arms of data.
 
     Depth is the outer loop, so the two routes differ only in how ``B`` is
@@ -169,6 +173,13 @@ def run(cfg: Fig4Config, rep=PTM, verbose=True, checkpoint=None):
 
     ``checkpoint(points)`` is called after each depth, which is what lets a
     multi-day run be read while it is still going.
+
+    ``state_path`` makes the run resumable.  After each depth everything needed
+    to continue is written there (:func:`save_state`); if the file already
+    exists, the run picks up after the last depth it records instead of
+    starting over, and returns what an uninterrupted run would: the shots bit
+    for bit, the values read off the map to round-off (see
+    :meth:`tem.map.MitigationMap.restore`).
     """
     circuit, ch_even, ch_odd = cfg.build()
     plan = clifford_plan(cfg.chi, method=cfg.svd_method)
@@ -204,8 +215,25 @@ def run(cfg: Fig4Config, rep=PTM, verbose=True, checkpoint=None):
             print(f"    layer {i:>3}/{cfg.max_depth}  map bond {M.max_bond():>4}"
                   f"  {time.perf_counter() - t_depth:8.1f}s", flush=True)
 
-    points = []
+    points, done = [], set()
+    if state_path is not None and os.path.exists(state_path):
+        points, rng_state, map_state = load_state(state_path, cfg)
+        rng.bit_generator.state = rng_state
+        done = {p.depth for p in points}
+        if mmap is not None:
+            mmap.restore(map_state)
+            if mmap.depth_built != max(done):
+                raise ValueError(f"{state_path}: map built to depth "
+                                 f"{mmap.depth_built}, points to {max(done)}")
+        del map_state
+        if verbose:
+            print(f"resuming from {state_path}: depths through {max(done)} "
+                  f"done" + ("" if mmap is None else
+                             f", map bond {mmap.max_bond}") + "\n", flush=True)
+
     for depth in sorted(cfg.depths):
+        if depth in done:
+            continue
         sub = circuit[:depth]
         t_depth = time.perf_counter()
         if mmap is not None and depth:
@@ -273,6 +301,12 @@ def run(cfg: Fig4Config, rep=PTM, verbose=True, checkpoint=None):
                       f"{p.seconds:7.1f}s", flush=True)
         if checkpoint is not None:
             checkpoint(points)
+        if state_path is not None:
+            t0 = time.perf_counter()
+            save_state(state_path, cfg, points, rng, mmap)
+            if verbose:
+                print(f"  state saved: {os.path.getsize(state_path) / 1e9:.2f} GB"
+                      f" in {time.perf_counter() - t0:.1f}s", flush=True)
     return points, circuit
 
 
@@ -311,6 +345,65 @@ def save(points, cfg: Fig4Config, path, extra=None):
 def load(path) -> dict:
     with np.load(path, allow_pickle=False) as d:
         return {k: d[k] for k in d.files}
+
+
+def from_arrays(cols) -> list:
+    """Points back from :func:`to_arrays`' columns (``overhead`` is derived)."""
+    kinds = {f.name: f.type for f in fields(Point)}
+    return [Point(arm=str(cols["arm"][i]),
+                  **{f: (int if kinds[f] == "int" else float)(cols[f][i])
+                     for f in _FIELDS})
+            for i in range(len(cols["arm"]))]
+
+
+# --- resumable state -----------------------------------------------------------
+def _config_key(cfg: Fig4Config) -> str:
+    return json.dumps(asdict(cfg), sort_keys=True)
+
+
+def save_state(path, cfg: Fig4Config, points, rng, mmap=None):
+    """Everything a run needs to continue after its last finished depth.
+
+    The points so far; the shot generator's state, since one stream is drawn
+    from across all depths and restoring it is what makes a resumed run draw
+    the same shots as an uninterrupted one; and on the map route M^dag itself.
+    Written under a temporary name and renamed into place, so a job killed
+    mid-write leaves the previous state intact rather than a truncated file.
+    """
+    arrays = {f"pt_{k}": v for k, v in to_arrays(points).items()}
+    arrays["config_json"] = np.array(_config_key(cfg))
+    arrays["rng_json"] = np.array(json.dumps(rng.bit_generator.state))
+    if mmap is not None:
+        arrays.update(mmap.state())
+    tmp = f"{path}.tmp"
+    with open(tmp, "wb") as fh:
+        np.savez(fh, **arrays)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    return path
+
+
+def load_state(path, cfg: Fig4Config):
+    """Read :func:`save_state`'s file: ``(points, rng_state, map_state)``.
+
+    Refuses a file written by a run with any other configuration -- a
+    different seed, bond or depth list would splice two experiments together
+    without any visible seam.
+    """
+    with np.load(path, allow_pickle=False) as d:
+        saved = json.loads(str(d["config_json"]))
+        want = json.loads(_config_key(cfg))
+        diff = sorted(k for k in set(saved) | set(want)
+                      if saved.get(k) != want.get(k))
+        if diff:
+            raise ValueError(f"{path} was written by a different run "
+                             f"({', '.join(diff)} differ)")
+        points = from_arrays({k[3:]: d[k] for k in d.files
+                              if k.startswith("pt_")})
+        rng_state = json.loads(str(d["rng_json"]))
+        map_state = {k: d[k] for k in d.files if k.startswith("map_")}
+    return points, rng_state, map_state
 
 
 def select(cols, arm):
@@ -501,6 +594,9 @@ def main(argv=None):
                     help="keep the drawn rates instead of matching "
                          "gamma_bar - 1 = 9.1e-4")
     ap.add_argument("--stem", default="fig4_paper")
+    ap.add_argument("--state", default=None, metavar="NPZ",
+                    help="resumable state, written after every depth; a run "
+                         "started on an existing file continues from it")
     ap.add_argument("--map-bond-study", action="store_true",
                     help="build M^dag standalone (App. M) beside the "
                          "observable route, at a size where both are cheap")
@@ -546,7 +642,8 @@ def main(argv=None):
         def checkpoint(pts):
             save(pts, cfg, f"{a.stem}.npz")
 
-        points, circuit = run(cfg, checkpoint=checkpoint)
+        points, circuit = run(cfg, checkpoint=checkpoint,
+                              state_path=a.state)
         print(f"\ntotal {time.perf_counter() - t0:.1f}s")
         cols = to_arrays(points)
         save(points, cfg, f"{a.stem}.npz")

@@ -267,6 +267,54 @@ class MitigationMap:
             self.bond_history.append(self.mpo.max_bond())
         return self
 
+    # -- checkpointing ---------------------------------------------------------
+    def state(self) -> dict:
+        """The built map as plain arrays, for a checkpoint; see :meth:`restore`.
+
+        Each site tensor is stored in (left, right, up, down) order, so the
+        record does not depend on quimb's randomly named bond indices.  At
+        n = 100 and bond 700 this is ~6 GB in float64 -- the map itself, not
+        the ~100 GB bond-2800 intermediate a layer passes through -- which is
+        what makes a run measured in days survivable past its wall clock.
+        """
+        out = {"map_depth_built": np.array(self.depth_built),
+               "map_bond_history": np.array(self.bond_history, dtype=int)}
+        if self.mpo is None:
+            return out
+        M, n = self.mpo, self.circuit.n_qubits
+        out["map_ind_ids"] = np.array([M.upper_ind_id, M.lower_ind_id,
+                                       M.site_tag_id])
+        for i in range(n):
+            order = ([M.bond(i - 1, i)] if i > 0 else []) \
+                + ([M.bond(i, i + 1)] if i < n - 1 else []) \
+                + [M.upper_ind(i), M.lower_ind(i)]
+            out[f"map_site_{i:04d}"] = M[M.site_tag(i)].transpose(*order).data
+        return out
+
+    def restore(self, state) -> "MitigationMap":
+        """Reinstate a map recorded by :meth:`state`.  Returns self.
+
+        Extending the restored map is the same recursion as extending the
+        original, so a resumed sweep reproduces an uninterrupted one -- to
+        round-off, not bit for bit: the live tensors are strided views into
+        the SVD's buffers, the restored ones are contiguous, and BLAS sums the
+        next contraction in a different order (~1e-14 relative, measured).
+        """
+        import quimb.tensor as qtn
+
+        self.depth_built = int(state["map_depth_built"])
+        self.bond_history = [int(b) for b in state["map_bond_history"]]
+        if self.depth_built == 0:
+            self.mpo = None
+            return self
+        upper, lower, site = (str(s) for s in state["map_ind_ids"])
+        arrays = [np.asarray(state[f"map_site_{i:04d}"])
+                  for i in range(self.circuit.n_qubits)]
+        self.mpo = qtn.MatrixProductOperator(
+            arrays, shape="lrud", upper_ind_id=upper, lower_ind_id=lower,
+            site_tag_id=site)
+        return self
+
     def observable(self, obs_mps):
         """vec(B) = M^dag(A) for an observable MPS, compressed per the plan."""
         if self.mpo is None:
