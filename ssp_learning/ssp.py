@@ -359,6 +359,165 @@ def from_quimb(mpo):
     return out
 
 
+# --- MPO algebra -----------------------------------------------------------
+#
+# Everything below stays inside the SSP class: the mask is closed under
+# products (a = 0 <-> c = 0 <-> b = 0), so composition preserves it, and
+# compression works in the 10-dimensional local space of allowed (a, b)
+# pairs, so truncated MPOs are SSP by construction.
+
+MASK_PAIRS = [(a, b) for a in range(4) for b in range(4) if SSP_MASK[a, b]]
+_ROWS = np.array([a for a, _ in MASK_PAIRS])
+_COLS = np.array([b for _, b in MASK_PAIRS])
+
+
+def scale(cores, s):
+    """s * E, by rescaling the first core."""
+    out = [A.copy() for A in cores]
+    out[0] = out[0] * s
+    return out
+
+
+def compose(c1, c2):
+    """PTM product E1 E2 (E2 acts first).  Bond dimensions multiply."""
+    out = []
+    for A, B in zip(c1, c2):
+        C = np.einsum('lacr,mcbs->lmabrs', A, B)
+        out.append(C.reshape(A.shape[0] * B.shape[0], 4, 4,
+                             A.shape[3] * B.shape[3]))
+    return out
+
+
+def to_local(cores):
+    """Cores as (D_left, 10, D_right) tensors over the allowed (a, b) pairs."""
+    return [A[:, _ROWS, _COLS, :] for A in cores]
+
+
+def from_local(vs):
+    out = []
+    for V in vs:
+        A = np.zeros((V.shape[0], 4, 4, V.shape[2]), dtype=V.dtype)
+        A[:, _ROWS, _COLS, :] = V
+        out.append(A)
+    return out
+
+
+def compress(cores, max_bond=None, tol=1e-13):
+    """Optimal (Frobenius) truncation of every bond, in the SSP local space.
+
+    Left-canonicalise by QR, then sweep right to left with SVDs; singular
+    values below `tol` times the largest at that bond are dropped, and at most
+    `max_bond` are kept.  With the defaults this only removes redundancy.
+    """
+    V = to_local(cores)
+    n = len(V)
+    for q in range(n - 1):
+        dl, d, dr = V[q].shape
+        Q, R = np.linalg.qr(V[q].reshape(dl * d, dr))
+        V[q] = Q.reshape(dl, d, -1)
+        V[q + 1] = np.einsum('ij,jkl->ikl', R, V[q + 1])
+    for q in range(n - 1, 0, -1):
+        dl, d, dr = V[q].shape
+        U, s, Wt = np.linalg.svd(V[q].reshape(dl, d * dr), full_matrices=False)
+        k = int((s > tol * s[0]).sum()) if s[0] > 0 else 1
+        if tol == 0.0:
+            k = len(s)
+        k = max(k, 1)
+        if max_bond is not None:
+            k = min(k, max_bond)
+        V[q] = Wt[:k].reshape(k, d, dr)
+        V[q - 1] = np.einsum('ijk,kl->ijl', V[q - 1], U[:, :k] * s[:k])
+    return from_local(V)
+
+
+def bond_dims(cores):
+    return [A.shape[3] for A in cores[:-1]]
+
+
+def frobenius(cores):
+    return float(np.sqrt(max(overlap(cores, cores), 0.0)))
+
+
+def distance(c1, c2):
+    """||E1 - E2||_F without cancellation.
+
+    Squaring first (<E1,E1> - 2<E1,E2> + <E2,E2>) loses half the digits: for
+    channels near the identity the terms are ~4^N and the difference can be
+    ~1e-12 of that.  Instead the difference MPO is brought to right-canonical
+    form by orthogonal transformations, after which its norm is the norm of
+    the first core, accurate to round-off relative to ||E1|| + ||E2||.
+    """
+    D = compress(add(c1, scale(c2, -1.0)), tol=0.0)
+    return float(np.linalg.norm(D[0]))
+
+
+def newton_schulz_inverse(cores, tol=1e-12, max_bond=None, iters=60, cap=20):
+    """E^-1 as an MPO, by X <- X (2 I - E X) from X = I, compressing each step.
+
+    The residual I - E X is squared at every iteration, so for a channel near
+    the identity a handful of iterations reach machine precision.  `tol` is
+    the relative singular-value cut used in the intermediate compressions;
+    `max_bond`, if given, truncates the result at the end.  Returns None if
+    the iteration diverges (E far from the identity in some sector).
+    """
+    n = len(cores)
+    idn = identity_cores(n)
+    ref = max(distance(cores, idn), 1e-300)
+    X = idn
+    last, worse = np.inf, 0
+    try:
+        for _ in range(iters):
+            EX = compress(compose(cores, X), tol=tol, max_bond=cap)
+            R = compress(add(scale(idn, 2.0), scale(EX, -1.0)), tol=tol, max_bond=cap)
+            X = compress(compose(X, R), tol=tol, max_bond=cap)
+            res = distance(compress(compose(X, cores), tol=tol, max_bond=cap), idn) / ref
+            if not np.isfinite(res) or res > 1e6:
+                return None
+            worse = worse + 1 if res > 0.999 * last else 0
+            last = min(last, res)
+            if res < 1e-13 or worse >= 6:
+                break
+    except np.linalg.LinAlgError:
+        return None
+    if res > 1e-8:
+        return None
+    if max_bond is not None:
+        X = compress(X, max_bond=max_bond)
+    return X
+
+
+def inverse(cores, max_bond=None):
+    """E^-1 as an MPO: Newton-Schulz, or a dense inverse for n <= 6 when
+    Newton-Schulz diverges.  None if neither is available."""
+    X = newton_schulz_inverse(cores)
+    if X is None and len(cores) <= 6:
+        X = from_dense(np.linalg.inv(dense(cores)), len(cores))
+    if X is not None and max_bond is not None:
+        X = compress(X, max_bond=max_bond)
+    return X
+
+
+def from_dense(E, n, tol=1e-13):
+    """Exact SSP MPO of a dense SSP PTM, by sequential SVD in the local
+    10-dimensional space.  Only for cross-checks at small n."""
+    T = E.reshape([4] * n + [4] * n)
+    # pair (a_q, b_q) site by site, then keep only the allowed pairs
+    perm = [x for q in range(n) for x in (q, n + q)]
+    T = T.transpose(perm).reshape([16] * n)
+    flat = _ROWS * 4 + _COLS
+    C = T[np.ix_(*([flat] * n))]
+    vs, left = [], 1
+    for q in range(n - 1):
+        M = C.reshape(left * N_SSP, -1)
+        U, s, Wt = np.linalg.svd(M, full_matrices=False)
+        k = max(1, int((s > tol * s[0]).sum()))
+        vs.append(U[:, :k].reshape(left, N_SSP, k))
+        C = (s[:k, None] * Wt[:k])
+        left = k
+    vs.append(C.reshape(left, N_SSP, 1))
+    return from_local(vs)
+
+
 # --- self test -------------------------------------------------------------
 
 def _generic_order2(cores):
@@ -414,6 +573,19 @@ def selftest(n=5, chi=4, seed=0, verbose=True):
             abs(dense(random_ssp_channel(4, 1, np.random.default_rng(7)))[a, b])
             for a in range(4 ** 4) for b in range(4 ** 4)
             if support(a, 4) != support(b, 4)])
+
+    other = random_ssp_channel(n, 2, rng, eps=0.2)
+    EO = dense(other)
+    checks['compose = matrix product'] = np.abs(dense(compose(cores, other)) - E @ EO).max()
+    checks['compress is exact without truncation'] = np.abs(
+        dense(compress(compose(cores, other))) - E @ EO).max()
+    checks['from_dense round trip'] = np.abs(dense(from_dense(E, n)) - E).max()
+    weak = random_ssp_channel(n, chi, rng, eps=0.05)
+    X = newton_schulz_inverse(weak)
+    checks['Newton-Schulz inverse'] = (np.inf if X is None else
+                                       np.abs(dense(X) @ dense(weak) - np.eye(4 ** n)).max())
+    checks['distance = dense Frobenius'] = abs(
+        distance(cores, other) - np.linalg.norm(E - EO)) / np.linalg.norm(E - EO)
 
     try:
         checks['quimb round trip'] = max(

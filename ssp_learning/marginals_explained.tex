@@ -1,0 +1,402 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue!50!black]{hyperref}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{caption}
+\usepackage{tikz}
+\usetikzlibrary{positioning,calc,shapes.geometric}
+
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{keep}{HTML}{D55E00}
+\definecolor{brac}{HTML}{6A8EAE}
+\titleformat{\section}{\large\bfseries\color{accent}}{\thesection}{0.6em}{}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\color{accent} How two-qubit marginals are obtained from an MPO channel}
+\fancyhead[R]{\small\color{accent} 15 October 2026}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+
+\tikzset{
+  core/.style={draw, thick, rounded corners=2pt, minimum width=10mm,
+               minimum height=8mm, fill=accent!10, inner sep=0pt},
+  kept/.style={core, fill=keep!15, draw=keep!80!black},
+  tcore/.style={draw, thick, rounded corners=2pt, minimum width=7mm,
+                minimum height=6mm, fill=gray!15, inner sep=0pt},
+  ket/.style={thick, black},
+  bra/.style={thick, brac},
+  pauli/.style={line width=1.6pt},
+  bond/.style={very thick},
+  dot/.style={circle, fill=black, inner sep=0pt, minimum size=4.5pt},
+  lab/.style={font=\scriptsize},
+  merge/.style={draw, thick, fill=white, isosceles triangle, isosceles triangle apex angle=60,
+                inner sep=0pt, minimum size=3mm, shape border rotate=90},
+}
+
+% doubled legs of a core at x (ket at x-0.2, bra at x+0.2)
+\newcommand{\openlegs}[2]{%
+  \draw[ket] ({#1-0.2},0.4) -- ({#1-0.2},0.95) node[above,lab,black]{$i_{#2}$};
+  \draw[bra] ({#1+0.2},0.4) -- ({#1+0.2},0.95) node[above,lab,brac]{$i'_{#2}$};
+  \draw[ket] ({#1-0.2},-0.4) -- ({#1-0.2},-0.95) node[below,lab,black]{$j_{#2}$};
+  \draw[bra] ({#1+0.2},-0.4) -- ({#1+0.2},-0.95) node[below,lab,brac]{$j'_{#2}$};}
+\newcommand{\closedlegs}[1]{%
+  \draw[ket] ({#1-0.2},0.4) -- ({#1-0.2},0.75);
+  \draw[bra] ({#1+0.2},0.4) -- ({#1+0.2},0.75);
+  \draw[thick] ({#1-0.2},0.75) arc (180:0:0.2);
+  \draw[ket] ({#1-0.2},-0.4) -- ({#1-0.2},-0.75);
+  \draw[bra] ({#1+0.2},-0.4) -- ({#1+0.2},-0.75);
+  \draw[thick] ({#1-0.2},-0.75) arc (180:360:0.2);
+  \node[lab] at ({#1+0.48},-0.98) {$\times\tfrac12$};}
+% single Pauli legs
+\newcommand{\paulilegs}[2]{%
+  \draw[pauli] (#1,0.4) -- (#1,0.95) node[above,lab]{$a_{#2}$};
+  \draw[pauli] (#1,-0.4) -- (#1,-0.95) node[below,lab]{$b_{#2}$};}
+\newcommand{\dotlegs}[1]{%
+  \draw[pauli] (#1,0.4) -- (#1,0.75) node[dot]{};
+  \draw[pauli] (#1,-0.4) -- (#1,-0.75) node[dot]{};}
+
+\newcommand{\Tr}{\operatorname{Tr}}
+\newcommand{\supp}{\operatorname{supp}}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\color{accent} How the two-qubit marginals are obtained}\\[5pt]
+{\large from a noise channel written as an MPO}\\[4pt]
+{\small TEM project, \texttt{ssp\_learning/} \quad$\cdot$\quad 15 October 2026}
+\end{center}
+\vspace{2pt}\hrule\vspace{8pt}
+
+This note explains, with the diagrammatic rules of
+Refs.~\cite{wood,bridgeman}, what ``marginalising'' a noise channel means
+and why, for a channel written as a matrix product operator (MPO) in the
+Pauli basis, it amounts to fixing the traced-out legs to the identity Pauli.
+Section~\ref{sec:rules} sets up the rules, Section~\ref{sec:steps} applies
+them to an MPO, and Section~\ref{sec:examples} works through three examples.
+
+%=====================================================================
+\section{The rules}
+\label{sec:rules}
+
+\paragraph{Wires and boxes.} A tensor is a box; each index is a wire;
+connecting two wires sums over the shared index. A density matrix $\rho$ of one
+qubit has two indices, a ket index $i$ and a bra index $i'$
+($\rho_{ii'}=\langle i|\rho|i'\rangle$). We draw the ket wire in black and the
+bra wire in blue, and let time run upwards: inputs at the bottom, outputs at
+the top.
+
+\paragraph{A channel.} A channel $\mathcal E$ maps $\rho$ to
+$\mathcal E(\rho)_{ii'}=\sum_{jj'}S_{ii',jj'}\,\rho_{jj'}$. Its
+\emph{superoperator} $S$ has, per qubit, two output wires $(i,i')$ and two
+input wires $(j,j')$ (Fig.~\ref{fig:rules}a).
+
+\paragraph{Partial trace and the maximally mixed state.}
+\begin{itemize}
+\item Tracing out an output qubit sets $i=i'$ and sums: the ket and bra output
+wires are joined by a \emph{cap} (Fig.~\ref{fig:rules}b).
+\item Feeding the maximally mixed state $I/2$ into an input sets
+$\rho_{jj'}=\delta_{jj'}/2$: the ket and bra input wires are joined by a
+\emph{cup}, with a factor $\tfrac12$ (Fig.~\ref{fig:rules}c).
+\end{itemize}
+
+\paragraph{The Pauli basis.} The four normalised Pauli matrices
+$P_a=\sigma_a/\sqrt2$, $a\in\{I,X,Y,Z\}$, form an orthonormal basis of
+$2\times2$ matrices: $\Tr[P_aP_b]=\delta_{ab}$. Any matrix $\rho$ has Pauli
+coordinates $\rho_a=\Tr[P_a\rho]$, and the pair of wires $(i,i')$ can be
+replaced by a single wire carrying $a$, through the tensor
+$(P_a)_{i'i}$ (the triangle in Fig.~\ref{fig:rules}d; we draw Pauli wires
+thick). In this basis the channel is its Pauli transfer matrix (PTM)
+$E_{ab}=\Tr[P_a\,\mathcal E(P_b)]$, a $4\times4$ matrix per qubit, $4^N\times
+4^N$ for $N$ qubits.
+
+\paragraph{What the cap and the cup become in the Pauli basis.} Since
+$\Tr[P_a]=\sqrt2\,\delta_{aI}$:
+\begin{itemize}
+\item the trace of any matrix is $\Tr X=\sqrt2\,X_I$: the cap equals
+$\sqrt2$ times the vector $e_I=(1,0,0,0)$ on the Pauli wire;
+\item the maximally mixed state has coordinates $(I/2)_a=\delta_{aI}/\sqrt2$:
+the cup with its $\tfrac12$ equals $e_I/\sqrt2$.
+\end{itemize}
+A traced-out qubit has a cap on its output and a cup on its input, and the two
+factors cancel, $\sqrt2\cdot\tfrac1{\sqrt2}=1$. We draw $e_I$ as a black dot
+(Fig.~\ref{fig:rules}e).
+
+\begin{figure}[!htb]
+\centering
+\begin{tikzpicture}[x=10mm,y=10mm]
+% (a)
+\node[font=\small\bfseries] at (0,1.9) {(a)};
+\node[core, minimum width=9mm] (s) at (0,0) {$S$};
+\openlegs{0}{}
+\node[lab, align=center] at (0,-2.0) {superoperator\\ of one qubit};
+% (b)
+\begin{scope}[xshift=26mm]
+\node[font=\small\bfseries] at (0,1.9) {(b)};
+\node[core, minimum width=9mm] at (0,0) {$S$};
+\draw[ket] (-0.2,0.4) -- (-0.2,0.75); \draw[bra] (0.2,0.4) -- (0.2,0.75);
+\draw[thick] (-0.2,0.75) arc (180:0:0.2);
+\draw[ket] (-0.2,-0.4) -- (-0.2,-0.95); \draw[bra] (0.2,-0.4) -- (0.2,-0.95);
+\node[lab, align=center] at (0,-2.0) {trace the output:\\ cap, $\sum_i S_{ii,\cdot}$};
+\end{scope}
+% (c)
+\begin{scope}[xshift=52mm]
+\node[font=\small\bfseries] at (0,1.9) {(c)};
+\node[core, minimum width=9mm] at (0,0) {$S$};
+\draw[ket] (-0.2,0.4) -- (-0.2,0.95); \draw[bra] (0.2,0.4) -- (0.2,0.95);
+\draw[ket] (-0.2,-0.4) -- (-0.2,-0.75); \draw[bra] (0.2,-0.4) -- (0.2,-0.75);
+\draw[thick] (-0.2,-0.75) arc (180:360:0.2);
+\node[lab] at (0.5,-0.98) {$\times\tfrac12$};
+\node[lab, align=center] at (0,-2.0) {input $I/2$:\\ cup $\times\tfrac12$};
+\end{scope}
+% (d)
+\begin{scope}[xshift=82mm]
+\node[font=\small\bfseries] at (-0.4,1.9) {(d)};
+\draw[ket] (-0.2,-0.9) -- (-0.2,-0.25); \draw[bra] (0.2,-0.9) -- (0.2,-0.25);
+\node[lab] at (-0.2,-1.08) {$i$}; \node[lab,brac] at (0.2,-1.08) {$i'$};
+\node[merge] (m) at (0,0) {};
+\draw[pauli] (m.apex) -- (0,0.95) node[above,lab]{$a$};
+\node[lab, align=center] at (0,-2.0) {$(P_a)_{i'i}$: two wires\\ become one Pauli wire};
+\end{scope}
+% (e)
+\begin{scope}[xshift=118mm]
+\node[font=\small\bfseries] at (0,1.9) {(e)};
+\draw[ket] (-1.1,0.3) -- (-1.1,0.7); \draw[bra] (-0.7,0.3) -- (-0.7,0.7);
+\draw[thick] (-1.1,0.7) arc (180:0:0.2);
+\node[font=\small] at (0.05,0.62) {$=\sqrt2\,\times$};
+\draw[pauli] (0.95,0.3) -- (0.95,0.8) node[dot]{};
+\draw[ket] (-1.1,-0.35) -- (-1.1,-0.75); \draw[bra] (-0.7,-0.35) -- (-0.7,-0.75);
+\draw[thick] (-1.1,-0.75) arc (180:360:0.2);
+\node[font=\small] at (0.15,-0.72) {$\times\tfrac12=\tfrac1{\sqrt2}\,\times$};
+\draw[pauli] (1.35,-0.35) -- (1.35,-0.85) node[dot]{};
+\node[lab, align=center] at (0.1,-2.0) {dot $=e_I=(1,0,0,0)$};
+\end{scope}
+\end{tikzpicture}
+\caption{Diagrammatic rules. Black wires: ket indices; blue wires: bra
+indices; thick wires: Pauli indices.}
+\label{fig:rules}
+\end{figure}
+
+%=====================================================================
+\section{Marginalising an MPO channel, step by step}
+\label{sec:steps}
+
+Take $N=3$ qubits and the marginal on $S=\{1,2\}$:
+\[
+\mathcal E_{12}(\rho_{12})=\Tr_3\,\mathcal E\big(\rho_{12}\otimes I/2\big).
+\]
+Physically: prepare qubit 3 maximally mixed (in an experiment, in a random
+computational basis state), apply the noise, and ignore qubit 3. The result is
+a two-qubit channel.
+
+\paragraph{Step 1: the channel as an MPO with doubled legs.} The
+superoperator is written as an MPO: one core per qubit, with two output and
+two input wires per qubit and bond wires between neighbouring cores
+(Fig.~\ref{fig:steps}, top row). Applying the rules of
+Section~\ref{sec:rules} to qubit 3 puts a cap on its output and a cup
+($\times\frac12$) on its input. Cores 1 and 2 keep their open wires; they
+carry the two-qubit marginal.
+
+\paragraph{Step 2: the same in the Pauli basis.} Merging each ket--bra pair
+into a Pauli wire turns the superoperator MPO into the PTM MPO, with cores
+$A_q[a_q,b_q]$, each a $D_{q-1}\times D_q$ matrix for fixed Pauli labels
+(middle row). The cap and the cup of qubit 3 become two dots with an overall
+factor 1. Hence
+\[
+(E_{12})_{a_1a_2,\;b_1b_2}=E_{a_1a_2I,\;b_1b_2I},
+\]
+the PTM of the marginal is the submatrix of the full PTM with the identity
+Pauli on qubit 3, in both the output and the input.
+
+\paragraph{Step 3: the capped core becomes a matrix on the bond.} A core with
+both Pauli wires fixed to $I$ has only its bond wires left: it is the
+$D_{q-1}\times D_q$ matrix $T_q=A_q[I,I]$, the \emph{vacuum block} (bottom
+row). The traced qubit does not simply disappear: $T_q$ can pass
+correlations along the chain (Example~B below).
+
+\begin{figure}[!htb]
+\centering
+\begin{tikzpicture}[x=10mm,y=10mm]
+% row 1: doubled legs
+\node[font=\small\bfseries, anchor=west] at (-1.2,1.75) {Step 1: superoperator MPO, qubit 3 traced out};
+\node[kept] (c1) at (0,0) {}; \node[kept] (c2) at (2.2,0) {}; \node[core] (c3) at (4.4,0) {};
+\node at (c1) {$A_1$}; \node at (c2) {$A_2$}; \node at (c3) {$A_3$};
+\draw[bond] (c1) -- (c2); \draw[bond] (c2) -- (c3);
+\openlegs{0}{1} \openlegs{2.2}{2} \closedlegs{4.4}
+\node[lab, anchor=west, align=left] at (5.4,0.75) {cap: $\Tr_3$};
+\node[lab, anchor=west, align=left] at (5.4,-0.75) {cup $\times\tfrac12$: input $I/2$};
+\node[font=\small] at (7.5,0) {$=\ \mathcal E_{12}$};
+% row 2: Pauli legs
+\begin{scope}[yshift=-36mm]
+\node[font=\small\bfseries, anchor=west] at (-1.2,1.65) {Step 2: Pauli (PTM) MPO; cap and cup become dots};
+\node[kept] (d1) at (0,0) {$A_1$}; \node[kept] (d2) at (2.2,0) {$A_2$}; \node[core] (d3) at (4.4,0) {$A_3$};
+\draw[bond] (d1) -- node[above,lab]{$D_1$} (d2); \draw[bond] (d2) -- node[above,lab]{$D_2$} (d3);
+\paulilegs{0}{1} \paulilegs{2.2}{2} \dotlegs{4.4}
+\node[lab, anchor=west, align=left] at (5.4,0.6) {$\sqrt2\,e_I$};
+\node[lab, anchor=west, align=left] at (5.4,-0.6) {$e_I/\sqrt2$};
+\node[font=\small, anchor=west] at (6.6,0) {$=(E_{12})_{a_1a_2,\,b_1b_2}=E_{a_1a_2I,\,b_1b_2I}$};
+\end{scope}
+% row 3: vacuum block
+\begin{scope}[yshift=-70mm]
+\node[font=\small\bfseries, anchor=west] at (-1.2,1.55) {Step 3: the capped core is the vacuum block $T_3=A_3[I,I]$};
+\node[kept] (f1) at (0,0) {$A_1$}; \node[kept] (f2) at (2.2,0) {$A_2$}; \node[tcore] (f3) at (4.4,0) {$T_3$};
+\draw[bond] (f1) -- (f2); \draw[bond] (f2) -- (f3);
+\paulilegs{0}{1} \paulilegs{2.2}{2}
+\node[font=\small, anchor=west] at (5.2,0) {$(E_{12})_{a_1a_2,\,b_1b_2}=A_1[a_1,b_1]\,A_2[a_2,b_2]\,T_3$};
+\end{scope}
+\end{tikzpicture}
+\caption{Marginal of a three-qubit MPO channel on qubits 1 and 2. Orange cores
+carry the kept qubits.}
+\label{fig:steps}
+\end{figure}
+
+\paragraph{General rule.} For any set $S$ of kept qubits, every qubit outside
+$S$ contributes its vacuum block. For two kept qubits $i<j$,
+\[
+(E_{ij})_{a_ia_j,\,b_ib_j}=
+\underbrace{T_1\cdots T_{i-1}}_{\ell_i}\;A_i[a_i,b_i]\;
+T_{i+1}\cdots T_{j-1}\;A_j[a_j,b_j]\;
+\underbrace{T_{j+1}\cdots T_N}_{r_j},
+\]
+with $\ell_i$ a row vector and $r_j$ a column vector (Fig.~\ref{fig:general}).
+The cost is a product of small matrices; no $4^N\times4^N$ object is formed.
+
+\begin{figure}[!htb]
+\centering
+\begin{tikzpicture}[x=10mm,y=10mm,scale=0.9,every node/.style={transform shape}]
+\foreach \q/\x in {1/0,3/3.6,4/5.0,6/8.6} {
+  \node[core] (g\q) at (\x,0) {$A_{\q}$}; \dotlegs{\x} }
+\foreach \q/\x in {2/1.8,5/6.8} {
+  \node[kept] (g\q) at (\x,0) {$A_{\q}$}; \paulilegs{\x}{\q} }
+\foreach \u/\v in {1/2,2/3,3/4,4/5,5/6} \draw[bond] (g\u) -- (g\v);
+\node at (9.7,0) {$=$};
+\begin{scope}[xshift=104mm]
+\node[tcore] (h1) at (0,0) {$\ell_2$};
+\node[kept] (h2) at (1.3,0) {$A_2$}; \paulilegs{1.3}{2}
+\node[tcore, minimum width=11mm] (h3) at (2.9,0) {$T_3T_4$};
+\node[kept] (h5) at (4.5,0) {$A_5$}; \paulilegs{4.5}{5}
+\node[tcore] (h6) at (5.7,0) {$r_5$};
+\foreach \u/\v in {1/2,2/3,3/5,5/6} \draw[bond] (h\u) -- (h\v);
+\end{scope}
+\end{tikzpicture}
+\caption{Two-qubit marginal on $\{2,5\}$ of a six-qubit channel.}
+\label{fig:general}
+\end{figure}
+
+\paragraph{Which numbers are the two-qubit data.} The marginal $E_{ij}$ is a
+$16\times16$ matrix. For an SSP channel it is block diagonal in the sectors
+``identity on both'' ($1\times1$, equal to 1), ``non-identity on $i$ only''
+($3\times3$, the one-qubit marginal), ``non-identity on $j$ only'' ($3\times3$)
+and ``non-identity on both'' ($9\times9$). The new information in a two-qubit
+marginal is the $9\times9$ block: restrict $a_i,b_i,a_j,b_j$ to $\{X,Y,Z\}$,
+\[
+m_{ij}[\mu,\nu]=\ell_i\,B_i[\mu]\,T_{i+1}\cdots T_{j-1}\,B_j[\nu]\,r_j,
+\]
+where $B_q[\mu]=A_q[a,b]$ for $\mu=(a,b)\in\{X,Y,Z\}^2$ is the \emph{active
+block} of core $q$.
+
+%=====================================================================
+\section{Examples}
+\label{sec:examples}
+
+\paragraph{Example A: correlated dephasing on two qubits, without an MPO.}
+Let $\mathcal E(\rho)=(1-p)\rho+p\,(Z\otimes Z)\rho(Z\otimes Z)$. Its marginal on
+qubit 1 is
+\[
+\mathcal E_1(\rho_1)=\Tr_2\,\mathcal E(\rho_1\otimes I/2)
+=(1-p)\rho_1+p\,Z\rho_1Z\cdot\Tr\big[Z\tfrac I2Z\big]
+=(1-p)\rho_1+p\,Z\rho_1Z,
+\]
+a single-qubit dephasing channel. In the PTM: $\mathcal E$ is diagonal, with
+entry $1$ on Pauli strings that commute with $Z\otimes Z$ and $1-2p$ on those
+that anticommute. The marginal keeps the strings $\sigma_a\otimes I$: $XI$ and $YI$
+anticommute with $Z\otimes Z$, while $II$ and $ZI$ commute, so
+$E_1=\mathrm{diag}(1,\,1-2p,\,1-2p,\,1)$ in the order $(I,X,Y,Z)$, the PTM of
+dephasing.
+
+\paragraph{Example B: a bond-dimension-2 MPO.} Three qubits with global
+correlated dephasing,
+$\mathcal E(\rho)=(1-p)\rho+p\,Z^{\otimes3}\rho Z^{\otimes3}$. With
+$\mathrm{Id}=\mathrm{diag}(1,1,1,1)$ (PTM of doing nothing) and
+$D=\mathrm{diag}(1,-1,-1,1)$ (PTM of $\rho\mapsto Z\rho Z$), the PTM is
+$E=(1-p)\,\mathrm{Id}\otimes\mathrm{Id}\otimes\mathrm{Id}+p\,D\otimes D\otimes D$, an MPO of
+bond dimension 2 with cores
+\[
+A_1=\begin{pmatrix}(1-p)\mathrm{Id} & pD\end{pmatrix},\qquad
+A_2=\begin{pmatrix}\mathrm{Id}&0\\0&D\end{pmatrix},\qquad
+A_3=\begin{pmatrix}\mathrm{Id}\\ D\end{pmatrix}.
+\]
+Each entry is a $4\times4$ PTM; the bond index selects ``no error'' (0) or
+``$Z$ on every qubit'' (1). The vacuum blocks take the $(I,I)$ entry of every
+PTM, which is 1 for both $\mathrm{Id}$ and $D$ (trace preservation):
+\[
+T_1=\begin{pmatrix}1-p&p\end{pmatrix},\qquad
+T_2=\begin{pmatrix}1&0\\0&1\end{pmatrix},\qquad
+T_3=\begin{pmatrix}1\\1\end{pmatrix}.
+\]
+The marginals follow by replacing the traced cores:
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+kept qubits & contraction & result\\
+\midrule
+$\{1,2\}$ & $A_1\,A_2\,T_3$ & $(1-p)\,\mathrm{Id}\otimes\mathrm{Id}+p\,D\otimes D$\\
+$\{1,3\}$ & $A_1\,T_2\,A_3$ & $(1-p)\,\mathrm{Id}\otimes\mathrm{Id}+p\,D\otimes D$\\
+$\{2,3\}$ & $T_1\,A_2\,A_3$ & $(1-p)\,\mathrm{Id}\otimes\mathrm{Id}+p\,D\otimes D$\\
+$\{1\}$ & $A_1\,T_2\,T_3$ & $(1-p)\,\mathrm{Id}+p\,D$ (dephasing)\\
+\bottomrule
+\end{tabular}
+\end{center}
+Tracing out qubit 2 leaves qubits 1 and 3 correlated, because $T_2$ is the
+identity on the bond and passes the hidden ``error / no error'' label from
+qubit 1 to qubit 3. The two-qubit datum $m_{12}$ is diagonal, with entries
+$(1-p)+p\,d_\mu d_\nu$ where $d=(-1,-1,+1)$ for $(X,Y,Z)$: for example
+$m_{12}[XX,XX]=1$, $m_{12}[XZ,XZ]=1-2p$, $m_{12}[ZZ,ZZ]=1$.
+
+\paragraph{Example C: the hidden-Markov channels used in the numerics.} In the
+test channels of \texttt{channels.py} a hidden state $k_q$ runs along the
+chain with transition matrices $P_q$, and qubit $q$ receives the local channel
+$E_q^{(k_q)}$. The cores are $A_q[l,r]=P_q(r|l)\,E_q^{(r)}$. Every local
+channel is trace preserving, $E_q^{(r)}[I,I]=1$, so the vacuum block is the
+transition matrix itself, $T_q=P_q$. A two-qubit marginal is then
+\[
+E_{ij}=\sum_{k_i,k_j}\Pr(k_i)\,\big(P_{i+1}\cdots P_j\big)(k_j|k_i)\;
+E_i^{(k_i)}\otimes E_j^{(k_j)} :
+\]
+tracing out the qubits between $i$ and $j$ multiplies their transition
+matrices, and the correlation between the noise on $i$ and on $j$ decays with
+their distance as the hidden chain forgets its state.
+
+%=====================================================================
+\section*{Summary of the rules}
+\begin{enumerate}
+\item Marginalising on $S$ means: input $I/2$ on every qubit outside $S$,
+apply the channel, trace those qubits out.
+\item In the doubled-wire picture: a cap on the output and a cup with
+$\frac12$ on the input of every traced qubit.
+\item In the normalised Pauli basis both become the vector $e_I$, with total
+factor 1. The PTM of the marginal is the submatrix of the full PTM with the
+identity Pauli on every traced qubit.
+\item In an MPO, every traced core becomes its vacuum block $T_q=A_q[I,I]$, a
+matrix on the bond that can carry correlations past the traced qubit.
+\end{enumerate}
+
+\begin{thebibliography}{9}
+\small
+\bibitem{wood} C.~J.~Wood, J.~D.~Biamonte, D.~G.~Cory, \emph{Tensor networks
+and graphical calculus for open quantum systems}, Quantum Inf.\ Comput.\
+\textbf{15}, 759 (2015), arXiv:1111.6950.
+\bibitem{bridgeman} J.~C.~Bridgeman, C.~T.~Chubb, \emph{Hand-waving and
+interpretive dance: an introductory course on tensor networks}, J.\ Phys.\ A
+\textbf{50}, 223001 (2017), arXiv:1603.03039.
+\end{thebibliography}
+
+\end{document}

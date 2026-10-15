@@ -1,0 +1,764 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue!50!black]{hyperref}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+
+\definecolor{accent}{HTML}{1F4E79}
+\titleformat{\section}{\large\bfseries\color{accent}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.6em}{}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\color{accent} SSP noise and matrix product operators}
+\fancyhead[R]{\small\color{accent} 15 October 2026}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+
+\newcommand{\supp}{\operatorname{supp}}
+\newcommand{\rank}{\operatorname{rank}}
+\newcommand{\Tr}{\operatorname{Tr}}
+\newcommand{\E}{\mathcal{E}}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\color{accent} Learning support-sector-preserving noise\\[3pt]
+with matrix product operators}\\[8pt]
+{\large Introduction and status report}\\[4pt]
+{\small TEM project, code in \texttt{ssp\_learning/} \quad$\cdot$\quad 15 October 2026}
+\end{center}
+\vspace{2pt}\hrule\vspace{10pt}
+
+\section*{Summary}
+
+A noise channel on $N$ qubits is called \emph{support-sector preserving}
+(SSP) if it maps every Pauli string to a linear combination of Pauli strings
+acting on the same set of qubits. This class contains all Pauli channels, all
+single-qubit coherent errors, and classically correlated mixtures of them. We
+ask whether an SSP channel written as a matrix product operator (MPO) of bond
+dimension $\chi$ can be reconstructed from its two-qubit marginals, which are
+the quantities measured by standard noise-learning experiments. The results so
+far are:
+\begin{enumerate}
+\item Two-qubit marginals determine the bond dimension $\chi$.
+\item Two-qubit marginals leave exactly $9(\chi-1)^2(N-2)$ parameters of the
+MPO undetermined (proved in Section~\ref{sec:proof}). An MPO fitted to
+two-qubit data reproduces the data and describes a different channel;
+mitigation with its inverse leaves at least as much noise as no mitigation.
+\item Three-qubit marginals determine the MPO for every bond dimension tested.
+\item For weak noise, the inverse channel is well approximated by an MPO with
+bond dimension at most $\chi+2$.
+\end{enumerate}
+
+%=====================================================================
+\section{Motivation}
+
+Tensor-network error mitigation (TEM)~\cite{tem} corrects measured expectation
+values for the effect of a noise channel $\E$ by applying $\E^{-1}$ to the
+measurement data in classical post-processing. This requires $\E^{-1}$ in a form
+that can be stored and applied for many qubits; a matrix product operator is
+such a form.
+
+The channel $\E$ must be learned from experiments. Learning protocols such as
+cycle benchmarking estimate the action of the noise on small groups of qubits,
+typically pairs. The model used in practice, the sparse Pauli--Lindblad
+model~\cite{spl}, assumes that the noise is diagonal in the Pauli basis; its
+parameters can be learned from pair data.
+
+Here we study a larger class, SSP channels, which also contains coherent
+rotations among $X$, $Y$, $Z$ and correlations between qubits. The question is
+whether an MPO description of an SSP channel can be determined from two-qubit
+data.
+
+%=====================================================================
+\section{Background}
+
+\subsection{Pauli strings and the Pauli transfer matrix}
+
+Write $\sigma_0=I$, $\sigma_1=X$, $\sigma_2=Y$, $\sigma_3=Z$. For
+$a=(a_1,\dots,a_N)\in\{0,1,2,3\}^N$ the Pauli string is
+$\sigma_a=\sigma_{a_1}\otimes\cdots\otimes\sigma_{a_N}$. The $4^N$ Pauli
+strings satisfy $\Tr[\sigma_a\sigma_b]=2^N\delta_{ab}$ and form a basis of the
+operators on $N$ qubits. Every density matrix can be written as
+\[
+\rho=2^{-N}\sum_b r_b\,\sigma_b,\qquad r_b=\Tr[\sigma_b\rho],
+\]
+so $\rho$ is described by the vector $r$ of its Pauli expectation values, with
+$r_0=\Tr\rho=1$.
+
+\begin{definition}[Pauli transfer matrix]
+The PTM of a linear map $\E$ on $N$ qubits is the real $4^N\times4^N$ matrix
+\[
+E_{ab}=2^{-N}\Tr\big[\sigma_a\,\E(\sigma_b)\big].
+\]
+\end{definition}
+
+If $\rho$ has Pauli vector $r$, then $\E(\rho)$ has Pauli vector $Er$, since
+\[
+\Tr[\sigma_a\E(\rho)]=2^{-N}\sum_b r_b\Tr[\sigma_a\E(\sigma_b)]=\sum_bE_{ab}r_b .
+\]
+It follows that
+\begin{itemize}
+\item applying $\E_1$ and then $\E_2$ corresponds to the matrix product $E_2E_1$;
+\item the identity channel has the identity matrix as PTM;
+\item $\E$ is trace preserving (TP) if and only if the first row is
+$E_{0b}=\delta_{0b}$, because $\Tr\E(\rho)=(Er)_0$ must equal $r_0$;
+\item $\E$ is unital, $\E(I)=I$, if and only if the first column is
+$E_{a0}=\delta_{a0}$.
+\end{itemize}
+
+\subsection{Support-sector-preserving channels}
+
+The \emph{support} of a Pauli string is the set of qubits on which it acts
+non-trivially, $\supp(a)=\{q:a_q\neq0\}$. For example
+$\supp(X\otimes I\otimes Z)=\{1,3\}$.
+
+\begin{definition}[SSP channel]
+A channel $\E$ is support-sector preserving if $E_{ab}=0$ whenever
+$\supp(a)\neq\supp(b)$.
+\end{definition}
+
+Equivalently, for every subset $S$ of qubits, $\E$ maps the space spanned by
+the Pauli strings with support $S$ into itself. If the Pauli strings are ordered
+by support, the PTM is block diagonal, with one block $E^{(S)}$ per subset $S$.
+Each qubit in $S$ carries one of $X,Y,Z$, so $E^{(S)}$ has size
+$3^{|S|}\times3^{|S|}$. For two qubits the blocks belong to $\{II\}$,
+$\{IX,IY,IZ\}$, $\{XI,YI,ZI\}$ and the nine strings with both qubits
+non-trivial: sizes $1,3,3,9$. The total number of free entries is
+$\sum_S9^{|S|}=\sum_k\binom{N}{k}9^k=10^N$, which grows exponentially with $N$.
+
+\paragraph{Examples.}
+\begin{itemize}
+\item A Pauli channel $\rho\mapsto\sum_Pp_PP\rho P$ has a diagonal PTM and is SSP.
+\item A single-qubit unitary maps $I$ to $I$ and maps $X,Y,Z$ to real linear
+combinations of $X,Y,Z$. Its PTM is $1\oplus O$ with $O\in SO(3)$, which is SSP.
+Tensor products and convex combinations of such maps are SSP; this includes
+classically correlated coherent errors.
+\item Amplitude damping with rate $\gamma$ maps $I$ to $I+\gamma Z$. The
+identity string (empty support) acquires a component with support $\{1\}$, so
+the channel is not SSP.
+\item Conjugation by $e^{-i\theta Z\otimes Z}$ maps $X\otimes I$ to
+$\cos(2\theta)\,X\otimes I+\sin(2\theta)\,Y\otimes Z$, changing the support from
+$\{1\}$ to $\{1,2\}$. It is not SSP.
+\end{itemize}
+
+\paragraph{Two direct consequences.} The identity string has empty support, so
+$E_{0b}=E_{a0}=0$ for $a,b\neq0$. An SSP channel is therefore TP if and only if
+$E_{00}=1$, and every TP SSP channel is unital. Products and inverses of SSP
+channels are SSP, since products and inverses of block-diagonal matrices with
+the same block structure are block diagonal.
+
+\subsection{Matrix product operators}
+
+Regard the PTM entry $E_{ab}$ as a function of $N$ index pairs $(a_q,b_q)$, one
+per qubit. An MPO writes it as a product of matrices,
+\begin{equation}
+E_{ab}=A_1[a_1,b_1]\,A_2[a_2,b_2]\cdots A_N[a_N,b_N],
+\label{eq:mpo}
+\end{equation}
+where $A_q[a,b]$ is a real $D_{q-1}\times D_q$ matrix for each of the 16 pairs
+$(a,b)$, and $D_0=D_N=1$ so that the product is a number. The array $A_q$ is
+the \emph{core} of qubit $q$, and $D_k$ is the \emph{bond dimension} between
+qubits $k$ and $k+1$. We write $\chi$ when $D_1=\dots=D_{N-1}$.
+
+\begin{proposition}\label{prop:mask}
+(i) If every core satisfies $A_q[a,b]=0$ whenever exactly one of $a,b$ is zero,
+then $\E$ is SSP. (ii) Every SSP channel has an MPO with this property.
+\end{proposition}
+\begin{proof}
+(i) If $\supp(a)\neq\supp(b)$, some qubit $q$ has exactly one of $a_q,b_q$
+equal to zero, and the factor $A_q[a_q,b_q]$ in~\eqref{eq:mpo} vanishes.
+(ii) In a non-zero entry of an SSP PTM, each qubit carries one of 10 index
+pairs: $(0,0)$, or $(p,s)$ with $p,s\in\{1,2,3\}$. Label these pairs
+$\mu\in\{0,1,\dots,9\}$, with $\mu=0$ for $(0,0)$. The non-zero entries of $E$
+then form a tensor $M_{\mu_1\cdots\mu_N}$ with $10^N$ entries. A tensor-train
+decomposition of $M$, with each core placed back in the $4\times4$ index space
+and zeros at the six excluded pairs, is an MPO with the stated property.
+\end{proof}
+
+Consequences:
+\begin{itemize}
+\item The SSP condition fixes 6 of the 16 entries of each core to zero. Each
+core has $10\,D_{q-1}D_q$ free entries.
+\item $D_k$ is at most the rank of $M$ reshaped as a $10^k\times10^{N-k}$
+matrix, so $D_k\le10^{\min(k,N-k)}$. In particular $D_1\le10$ and
+$D_{N-1}\le10$.
+\item For $\chi=1$ the MPO is a tensor product of single-qubit SSP maps.
+\end{itemize}
+
+We split every core into two parts, which play different roles below:
+\begin{align*}
+T_q&=A_q[0,0] && \text{(vacuum block)},\\
+B_q[\mu]&=A_q[p,s],\quad \mu=(p,s)\in\{1,2,3\}^2 && \text{(nine active blocks)}.
+\end{align*}
+
+\paragraph{Gauge freedom.} Replacing $A_q[a,b]$ by
+$G_{q-1}^{-1}A_q[a,b]\,G_q$, with invertible $D_k\times D_k$ matrices $G_k$ and
+$G_0=G_N=1$, leaves every product~\eqref{eq:mpo} unchanged. Different cores can
+therefore describe the same channel. These transformations preserve the zero
+pattern of Proposition~\ref{prop:mask} and contain $\sum_kD_k^2$ parameters.
+The number of parameters that affect the channel is
+\begin{equation}
+n_{\rm par}=\sum_{q=1}^{N}10\,D_{q-1}D_q-\sum_{k=1}^{N-1}D_k^2 ,
+\label{eq:npar}
+\end{equation}
+which for uniform $\chi$ equals $10[2\chi+(N-2)\chi^2]-(N-1)\chi^2$. In this
+count every $D_k$ must respect $D_k\le10^{\min(k,N-k)}$; a larger value adds
+parameters that have no effect on the channel.
+
+\subsection{Marginals}
+
+An experiment on a subset $S$ of qubits measures the \emph{marginal channel}
+\[
+\E_S(\rho_S)=\Tr_{\bar S}\Big[\E\big(\rho_S\otimes I_{\bar S}/2^{N-|S|}\big)\Big],
+\]
+obtained by preparing the other qubits $\bar S$ in the maximally mixed state,
+applying $\E$, and discarding $\bar S$.
+
+\begin{proposition}\label{prop:marg}
+The PTM of $\E_S$ is the submatrix of $E$ restricted to Pauli strings that are
+the identity outside $S$:\quad
+$(E_S)_{a_Sb_S}=E_{(a_S,0),(b_S,0)}$.
+\end{proposition}
+\begin{proof}
+Using $\Tr_S\big[A\,\Tr_{\bar S}X\big]=\Tr[(A\otimes I_{\bar S})X]$,
+\[
+(E_S)_{a_Sb_S}=2^{-|S|}\,2^{-(N-|S|)}
+\Tr\big[(\sigma_{a_S}\otimes I_{\bar S})\,\E(\sigma_{b_S}\otimes I_{\bar S})\big]
+=E_{(a_S,0),(b_S,0)}. \qedhere
+\]
+\end{proof}
+
+In the MPO~\eqref{eq:mpo} this means setting $a_q=b_q=0$ on every qubit outside
+$S$, i.e.\ replacing those cores by their vacuum blocks $T_q$.
+
+For an SSP channel the marginal on $S$ consists of the blocks $E^{(S')}$ with
+$S'\subseteq S$. The two-qubit marginals therefore provide all blocks with
+$|S|\le2$, in total $1+9N+81\binom N2$ numbers. We call these the
+\emph{two-qubit data}. Three-qubit data add the blocks with $|S|=3$,
+$729\binom N3$ numbers. Two further properties are used later:
+\begin{itemize}
+\item If $\E$ is CPTP, so is $\E_S$, being a composition of three CPTP maps.
+\item If $\E$ is SSP and invertible, $(\E_S)^{-1}=(\E^{-1})_S$: the inverse of a
+block-diagonal matrix consists of the inverted blocks, and $E_S$ consists of
+complete blocks. The marginals of $\E^{-1}$ are thus obtained by inverting the
+measured marginals, so learning $\E^{-1}$ and learning $\E$ are equivalent
+problems.
+\end{itemize}
+
+\subsection{Example: three qubits}
+
+With the labels of Proposition~\ref{prop:mask}, a three-qubit SSP channel is a
+$10\times10\times10$ tensor $M_{\mu_1\mu_2\mu_3}$. The two-qubit data are the
+entries with at least one index equal to $0$. The remaining
+$9\times9\times9=729$ entries form the three-body block $E^{(123)}$ and are not
+measured; without further assumptions they are arbitrary, apart from the
+constraint of complete positivity. The question of this note is whether an MPO
+of small bond dimension, which restricts the form of $M$, fixes them.
+
+%=====================================================================
+\section{How to decide whether the data determine the channel}
+\label{sec:method}
+
+Let $\theta$ denote all free entries of the cores and $\Phi(\theta)$ the list
+of two-qubit data computed from the MPO. Parameter vectors related by a gauge
+transformation give the same channel and the same data. We say that the data
+determine the channel near $\theta$ if every small change of $\theta$ that
+leaves $\Phi$ unchanged is a gauge transformation.
+
+This is tested with the Jacobian $J=\partial\Phi/\partial\theta$. A change
+$\delta\theta$ leaves $\Phi$ unchanged to first order if $J\,\delta\theta=0$;
+gauge directions always satisfy this. We define the \emph{deficiency}
+\[
+d=n_{\rm par}-\rank J .
+\]
+It is the number of independent directions in which the channel changes while
+the data stay fixed. If $d=0$ the data determine the channel locally, up to
+gauge. If $d>0$, a $d$-parameter family of different channels has the same data.
+
+\paragraph{Exact computation of $J$.} Each datum is a product of matrices that
+contains exactly one block from each core (Eq.~\eqref{eq:mpo} with some
+$a_q=b_q=0$). It is therefore linear in each core when the others are held
+fixed. The derivative with respect to one entry of core $q$ equals the same
+datum computed with core $q$ replaced by an array with a single entry equal to
+$1$. This gives $J$ exactly; its rank is obtained from the singular values with
+a relative threshold of $10^{-9}$. We evaluate $J$ at randomly chosen
+parameters, where its rank takes its maximal (generic) value with probability
+one.
+
+%=====================================================================
+\section{What we have done so far}
+\label{sec:results}
+
+\subsection{Code and test channels}
+
+The code is in \texttt{ssp\_learning/} and is independent of the TEM pipeline:
+\begin{itemize}
+\item \texttt{ssp.py}: construction of SSP MPOs, marginals, distances,
+conversion to \texttt{quimb}, self-tests;
+\item \texttt{identify.py}: Hankel matrices, exact Jacobians, fitting, error
+measures;
+\item \texttt{step1\_identifiability.py}: runs every computation reported below.
+\end{itemize}
+
+The test channels are $E=I+\varepsilon R$, where $R$ is a random MPO of bond
+dimension $\chi-1$ with the zero pattern of Proposition~\ref{prop:mask}. $E$
+has bond dimension $\chi$, is SSP, is invertible for small $\varepsilon$, and is
+rescaled so that $E_{00}=1$ (TP). Complete positivity is not imposed. Unless
+stated otherwise $\varepsilon=0.25$.
+
+At $N=5$, $\chi=4$ we verified against the full $4^N\times4^N$ PTM, with
+discrepancies below $5\times10^{-16}$: $E$ is SSP, TP and unital; marginals
+agree with Proposition~\ref{prop:marg}; $(\E_S)^{-1}=(\E^{-1})_S$; $\E^{-1}$ is
+SSP; two independent routines for the two-qubit data agree; conversion to
+\texttt{quimb} and back is exact.
+
+\subsection{Result 1: two-qubit data determine the bond dimension}
+
+Cut the chain between qubits $k$ and $k+1$. Arrange the two-qubit data with one
+active qubit $i\le k$ and one active qubit $j>k$ in a matrix $H_k$, with rows
+labelled by $(i,\mu)$ and columns by $(j,\nu)$. Each entry is a row vector on
+bond $k$ (the MPO left of the cut) times a column vector on bond $k$ (the MPO
+right of the cut), so $\rank H_k\le D_k$. For $\chi=1,\dots,5$ and $N=8$ we
+found $\rank H_k=D_k$ at every cut: the bond dimension can be read off from the
+two-qubit data.
+
+\subsection{Result 2: two-qubit data do not determine the cores}
+
+\begin{center}
+\begin{tabular}{@{}c|cccc|c@{}}
+\toprule
+& \multicolumn{4}{c|}{deficiency $d$ (two-qubit data)} & \\
+$\chi$ & $N=5$ & $N=6$ & $N=7$ & $N=8$ & $9(\chi-1)^2(N-2)$\\
+\midrule
+1 & 0 & 0 & 0 & 0 & 0\\
+2 & 27 & 36 & 45 & 54 & 27, 36, 45, 54\\
+3 & 108 & 144 & 180 & 216 & 108, 144, 180, 216\\
+4 & 243 & 324 & 405 & 486 & 243, 324, 405, 486\\
+5 & 432 & 576 & 720 & 864 & 432, 576, 720, 864\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+All 20 values equal $9(\chi-1)^2(N-2)$. For $\chi=1$ the two-qubit data
+determine the channel. For $\chi\ge2$ a family of channels of dimension
+$9(\chi-1)^2(N-2)$ has the same two-qubit data; at $N=8$, $\chi=3$, for
+example, 216 of the 537 parameters are undetermined. Section~\ref{sec:proof}
+proves the formula.
+
+\subsection{Result 3: a fit to two-qubit data gives a wrong channel}
+
+\paragraph{Fitting method.} Because every datum is linear in each core,
+minimising the squared error over one core with the others fixed is a linear
+least-squares problem with an exact solution. Alternating least squares (ALS)
+solves this problem for one core after another and repeats the sweep until the
+error stops decreasing. The gauge freedom makes each least-squares problem
+singular; a regularisation of $10^{-10}$ selects one solution.
+
+\paragraph{Error measures.} The \emph{fit residual} is the relative error of
+the fitted data. The \emph{residual noise}
+\[
+\eta=\frac{\|E_{\rm est}^{-1}E_{\rm true}-I\|_F}{\|E_{\rm true}-I\|_F}
+\]
+($\|\cdot\|_F$ the Frobenius norm) measures what mitigation with the fitted
+inverse achieves: $\eta=0$ removes all noise, $\eta=1$ is equivalent to no
+mitigation.
+
+We generated the exact two-qubit data of a known channel at $N=5$ and fitted
+an MPO of the same bond dimension:
+
+\begin{center}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+$\chi$ & 1 & 2 & 3 & 4\\
+\midrule
+fit residual & $1\times10^{-11}$ & $9\times10^{-10}$ & $2\times10^{-8}$ & $1\times10^{-7}$\\
+residual noise $\eta$ & 0.000 & 1.22 & 1.04 & 1.10\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For $\chi\ge2$ the fitted MPO reproduces the data to high accuracy and
+describes a different channel; mitigation with its inverse leaves slightly more
+noise than no mitigation. When the data do not determine the channel, a small
+fit residual gives no information on the quality of the model.
+
+\subsection{Result 4: three-qubit data determine the cores}
+
+\begin{center}
+\begin{tabular}{@{}ccccc@{}}
+\toprule
+$N$ & $\chi$ & $n_{\rm par}$ & $\rank J$ (two-qubit data) & $\rank J$ (three-qubit data)\\
+\midrule
+5 & 1 & 46 & 46 & 46\\
+5 & 2 & 144 & 117 & 144\\
+5 & 3 & 294 & 186 & 294\\
+5 & 4 & 496 & 253 & 496\\
+5 & 5 & 750 & 318 & 750\\
+5 & 10 & 2800 & 613 & 2800\\
+5 & 11 & 3168 & 648 & 3168\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+With three-qubit data $\rank J=n_{\rm par}$ in every case, so $d=0$. For
+$\chi=11$ the bonds next to the two ends are limited to 10, and $n_{\rm par}$
+is computed with bond dimensions $(10,11,11,10)$. An earlier version of this
+analysis reported $d=198$ at $\chi=11$; that value came from counting
+parameters with $D_1=D_4=11$, which exceeds the maximum of 10.
+
+Three-qubit data contain, for each core, entries in which qubits on both sides
+of that core are active. Section~\ref{sec:proof} shows that this is the
+information missing from two-qubit data. The same mechanism underlies the
+reconstruction of matrix product states from local reduced density
+matrices~\cite{cramer,baumgratz}. The experimental cost, $729\binom N3$
+numbers, is polynomial in $N$.
+
+\subsection{Result 5: fitting three-qubit data}
+
+ALS was applied to three-qubit data at $N=5$ from three starting points: random
+cores, the true cores plus a 10\% random perturbation, and the true cores plus
+a 1\% perturbation.
+
+\begin{center}
+\begin{tabular}{@{}c|ccc|ccc@{}}
+\toprule
+& \multicolumn{3}{c|}{fit residual} & \multicolumn{3}{c}{residual noise $\eta$}\\
+$\chi$ & random & 10\% & 1\% & random & 10\% & 1\%\\
+\midrule
+2 & $2\times10^{-3}$ & $2\times10^{-9}$ & $5\times10^{-10}$ & 115 & 0.000 & 0.000\\
+3 & $3\times10^{-8}$ & $1\times10^{-4}$ & $5\times10^{-7}$ & 0.000 & 40 & 0.002\\
+4 & $2\times10^{-8}$ & $1\times10^{-6}$ & $6\times10^{-5}$ & 0.000 & 0.016 & 180\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Convergence is irregular and does not improve when the start is closer to the
+true cores: the worst run started at 1\% distance. In all nine runs the final
+residual indicates the outcome. Runs that reached a residual below
+$2\times10^{-6}$ recovered the channel ($\eta\le0.016$); runs that stopped above
+$5\times10^{-5}$ did not ($\eta\ge40$). This is expected: since three-qubit data
+determine the channel, a small residual implies a correct channel. The open
+problem is the optimisation algorithm.
+
+\subsection{Result 6: a restricted MPO structure}
+
+We restricted the cores of qubits $2,\dots,N-1$ to be diagonal in the bond
+indices. The coefficient tensor then becomes a sum of $\chi$ product tensors,
+\[
+M_{\mu_1\cdots\mu_N}=\sum_{\alpha=1}^{\chi}
+c^{(1)}_{\mu_1\alpha}\,c^{(2)}_{\mu_2\alpha}\cdots c^{(N)}_{\mu_N\alpha},
+\]
+a form that includes classical mixtures of $\chi$ product channels. The number
+of parameters is $10\chi N-(N-1)\chi$.
+
+With two-qubit data the deficiency is $\chi(\chi-1)/2$, i.e.\ $1,3,6,10$ for
+$\chi=2,3,4,5$, identical for $N=4,5,6$ (and for $N=7$, tested at $\chi=3,5$).
+The number of undetermined parameters no longer grows with $N$. It is not zero,
+so two-qubit data do not fix this model completely; three-qubit data do
+($d=0$).
+
+\emph{Numerical note.} Products of diagonal vacuum blocks can decay
+exponentially along the chain, which makes the rank computation unreliable: at
+$N=7$, $\chi=5$ it returned $d=124$. Normalising the diagonal of each $T_q$ to
+$1$ gives $d=10$, with a gap of $10^{10}$ in the singular values.
+
+\subsection{Result 7: bond dimension of the inverse}
+
+TEM requires $\E^{-1}$. For $E=I+\varepsilon R$,
+$E^{-1}=I-\varepsilon R+\varepsilon^2R^2-\cdots$, and $R^n$ has bond dimension
+up to $(\chi-1)^n$, so $E^{-1}$ has in general a larger bond dimension than
+$E$. Its singular values across a cut decay quickly. At $N=5$, cut after qubit
+2, relative to the largest singular value:
+
+\begin{center}
+\begin{tabular}{@{}cc|cc|c@{}}
+\toprule
+& & \multicolumn{2}{c|}{number of singular values $>10^{-8}$} & \\
+$\chi$ & $\varepsilon$ & $E$ & $E^{-1}$ & $(\chi+1)$-th singular value of $E^{-1}$\\
+\midrule
+2 & 0.05 & 2 & 2 & $4\times10^{-12}$\\
+2 & 0.15 & 2 & 3 & $2\times10^{-7}$\\
+2 & 0.30 & 2 & 5 & $2\times10^{-4}$\\
+3 & 0.05 & 3 & 3 & $4\times10^{-13}$\\
+3 & 0.15 & 3 & 5 & $2\times10^{-8}$\\
+3 & 0.30 & 3 & 15 & $3\times10^{-5}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For $\varepsilon\le0.15$ an MPO of bond dimension $\chi+2$ reproduces $E^{-1}$
+to a relative accuracy of $10^{-8}$.
+
+\subsection{Summary of results}
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Question & Answer & Source\\
+\midrule
+Do two-qubit data fix $\chi$? & yes & Result 1\\
+Do two-qubit data fix the cores? & no: $9(\chi-1)^2(N-2)$ free & Result 2, Sec.~\ref{sec:proof}\\
+Fit to two-qubit data useful for mitigation? & no: $\eta\approx1$ & Result 3\\
+Do three-qubit data fix the cores? & yes, for all $\chi\le11$ tested & Result 4\\
+Does ALS reliably fit three-qubit data? & no; residual signals failure & Result 5\\
+Diagonal bonds, two-qubit data & $\chi(\chi-1)/2$ free, any $N$ & Result 6\\
+Bond dimension of $E^{-1}$ & $\le\chi+2$ for $\varepsilon\le0.15$ & Result 7\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%=====================================================================
+\section{Proof of the deficiency formula}
+\label{sec:proof}
+
+\begin{theorem}\label{thm:main}
+Consider an SSP MPO with bond dimensions $D_0=1,D_1,\dots,D_{N-1},D_N=1$,
+satisfying
+\begin{equation}
+D_k\le1+9\min(k,N-k)\qquad(k=1,\dots,N-1).
+\label{eq:hyp}
+\end{equation}
+At generic parameters the deficiency of the two-qubit data is
+\begin{equation}
+d=9\sum_{q=1}^{N}(D_{q-1}-1)(D_q-1).
+\label{eq:main}
+\end{equation}
+For $D_1=\dots=D_{N-1}=\chi$ the terms $q=1$ and $q=N$ vanish because
+$D_0=D_N=1$, and $d=9(\chi-1)^2(N-2)$.
+\end{theorem}
+
+For uniform $\chi$, condition~\eqref{eq:hyp} is most restrictive at $k=1$ and
+$k=N-1$, where it reads $\chi\le10$. This equals the maximum possible bond
+dimension at those cuts (Section 2.3), so~\eqref{eq:hyp} holds for every
+uniform $\chi$.
+
+\paragraph{Notation.} Define the \emph{vacuum vectors}
+\begin{align*}
+\ell_q&=T_1T_2\cdots T_{q-1} && \text{(row vector of length $D_{q-1}$, $\ell_1=1$)},\\
+r_q&=T_{q+1}\cdots T_N && \text{(column vector of length $D_q$, $r_N=1$)}.
+\end{align*}
+$\ell_q$ is the part of the MPO to the left of qubit $q$ when all those qubits
+are in the identity state, and $r_q$ the corresponding part to the right.
+
+\paragraph{Step 1: what the data depend on.} The two-qubit data are
+\[
+m_\emptyset=T_1\cdots T_N,\qquad
+m_i[\mu]=\ell_i\,B_i[\mu]\,r_i,\qquad
+m_{ij}[\mu,\nu]=\ell_i\,B_i[\mu]\,T_{i+1}\cdots T_{j-1}\,B_j[\nu]\,r_j\quad(i<j).
+\]
+For each qubit $q$ and each $\mu$ define
+\[
+x_q[\mu]=\ell_q\,B_q[\mu]\ \ \text{(row, length $D_q$)},\qquad
+y_q[\mu]=B_q[\mu]\,r_q\ \ \text{(column, length $D_{q-1}$)}.
+\]
+Then $m_i[\mu]=x_i[\mu]\,r_i$ and
+$m_{ij}[\mu,\nu]=x_i[\mu]\,T_{i+1}\cdots T_{j-1}\,y_j[\nu]$. All two-qubit data
+are functions of the $T_q$, $x_q$ and $y_q$ alone. Two choices of $B_q[\mu]$
+with the same $x_q[\mu]$ and $y_q[\mu]$ give identical data.
+
+\paragraph{Step 2: changes of $B$ that leave $x$ and $y$ fixed.} Fix $q$ and
+$\mu$ and write $B=B_q[\mu]$. A change $B\to B+\Delta$ leaves $x$ and $y$
+unchanged if and only if
+\begin{equation}
+\ell_q\,\Delta=0\qquad\text{and}\qquad\Delta\,r_q=0 .
+\label{eq:kernel}
+\end{equation}
+The first condition is one linear equation per column of $\Delta$, $D_q$
+equations; the second is one per row, $D_{q-1}$ equations. The two sets share
+exactly one combination: multiplying the first by $r_q$, or the second by
+$\ell_q$, gives the same equation $\ell_q\Delta r_q=0$. The number of
+independent equations is $D_{q-1}+D_q-1$, and the solutions of~\eqref{eq:kernel}
+form a space of dimension
+\[
+D_{q-1}D_q-(D_{q-1}+D_q-1)=(D_{q-1}-1)(D_q-1).
+\]
+A basis is given by the matrices $uv^{\mathsf T}$ with $\ell_qu=0$ and
+$v^{\mathsf T}r_q=0$.
+
+\emph{Example.} For $N=3$ and $\chi=2$, at the middle qubit the vectors $u$ and
+$v$ are fixed up to a factor, so $\Delta=\theta\,uv^{\mathsf T}$ with one free
+number $\theta$. The nine active blocks give nine free numbers $\theta_\mu$.
+They change the three-body block, whose entries are
+$x_1[\mu']\,B_2[\mu]\,y_3[\nu']$, by
+$\theta_\mu\,(x_1[\mu']u)(v^{\mathsf T}y_3[\nu'])$, which is generically
+non-zero. They do not change any two-qubit datum.
+
+For the first qubit $D_0=1$, so $\ell_1=1$ is a number and~\eqref{eq:kernel}
+forces $\Delta=0$; the same holds for the last qubit. The two end cores are
+fully fixed by $x$ and $y$. Summing over $q$ and over the nine values of $\mu$,
+the changes of the $B$'s that leave all $x$ and $y$ unchanged form a space of
+dimension
+\[
+K=9\sum_{q=1}^{N}(D_{q-1}-1)(D_q-1).
+\]
+
+\paragraph{Step 3: the data determine $T$, $x$, $y$ up to gauge.} We use the
+following fact.
+
+\begin{lemma}\label{lem:fact}
+Let $H=UV=U'V'$, where $U,U'$ have $D$ columns, $V,V'$ have $D$ rows, and
+$\rank H=D$. Then $U'=UG$ and $V'=G^{-1}V$ for an invertible $D\times D$ matrix
+$G$.
+\end{lemma}
+\begin{proof}
+$\rank H=D$ implies that $U$ and $U'$ have rank $D$ and both have the column
+space of $H$, so $U'=UG$ with $G$ invertible. Then $U(V-GV')=0$, and since the
+columns of $U$ are independent, $V=GV'$.
+\end{proof}
+
+Cut at bond $k$. Collect as rows of a matrix $U_k$ the vectors on bond $k$
+coming from the left: the vacuum $\ell_{k+1}$ and
+$u_{i\mu}=x_i[\mu]\,T_{i+1}\cdots T_k$ for $i\le k$, in total $1+9k$ rows.
+Collect as columns of $V_k$ the vectors coming from the right: $r_k$ and
+$v_{j\nu}=T_{k+1}\cdots T_{j-1}\,y_j[\nu]$ for $j>k$, in total $1+9(N-k)$
+columns. All products are two-qubit data:
+\[
+\ell_{k+1}r_k=m_\emptyset,\quad u_{i\mu}r_k=m_i[\mu],\quad
+\ell_{k+1}v_{j\nu}=m_j[\nu],\quad u_{i\mu}v_{j\nu}=m_{ij}[\mu,\nu].
+\]
+Hence $H_k=U_kV_k$ is a matrix of measured numbers. Condition~\eqref{eq:hyp}
+states that $U_k$ has at least $D_k$ rows and $V_k$ at least $D_k$ columns; at
+generic parameters both then have rank $D_k$, so $\rank H_k=D_k$ and by
+Lemma~\ref{lem:fact} the data fix $U_k$ and $V_k$ up to an invertible $G_k$.
+Choose one factorisation for every bond. Then:
+\begin{itemize}
+\item $x_k[\mu]$ is the row $u_{k\mu}$ of $U_k$, and $y_{k+1}[\nu]$ is the
+column $v_{k+1,\nu}$ of $V_k$;
+\item $T_{k+1}$ follows from the data in which qubit $k+1$ is in the identity
+state. These form the matrix $U_kT_{k+1}V_{k+1}$ (rows as in $U_k$, columns as
+in $V_{k+1}$), so $T_{k+1}=U_k^{+}\,(U_kT_{k+1}V_{k+1})\,V_{k+1}^{+}$, with
+$^+$ the pseudo-inverse.
+\end{itemize}
+A different choice of factorisations changes $T_{k+1}$ to
+$G_k^{-1}T_{k+1}G_{k+1}$ and $x$, $y$ accordingly, which is a gauge
+transformation. So $T$, $x$, $y$ are determined up to gauge.
+
+The same construction shows what is missing. Determining $B_{k+1}[\mu]$ itself
+would require the matrix $U_kB_{k+1}[\mu]V_{k+1}$. Its entries with an active
+qubit on the left and on the right involve three active qubits and are
+three-qubit data. Two-qubit data contain only its first row,
+$x_{k+1}[\mu]V_{k+1}$, and its first column, $U_ky_{k+1}[\mu]$. With
+three-qubit data the full matrix is available and
+$B_{k+1}[\mu]=U_k^+(U_kB_{k+1}[\mu]V_{k+1})V_{k+1}^+$, which explains Result 4.
+
+\paragraph{Step 4: counting.} The map from cores to data is the composition
+\[
+\text{cores}\ \longrightarrow\ (T,x,y)\ \longrightarrow\ \text{data}.
+\]
+The derivative of the first map has a kernel of dimension $K$ (Step 2; a
+change of any $T_q$ changes the output). On the image of the first map, the
+derivative of the second map has as kernel exactly the gauge directions
+(Step 3), of dimension $\sum_kD_k^2$. Therefore
+\[
+\rank J=\Big(\sum_q10\,D_{q-1}D_q-K\Big)-\sum_kD_k^2,
+\qquad
+d=n_{\rm par}-\rank J=K,
+\]
+which is~\eqref{eq:main}. The gauge contributions cancel, so the result does
+not depend on how the gauge is counted. $\blacksquare$
+
+\paragraph{Corollary.} For uniform $\chi$,
+$\rank J=(18\chi-9)N-\chi^2-16\chi+18$. This agrees with all 20 measured ranks
+of Result 2.
+
+\paragraph{Numerical check of the general formula.} Non-uniform bond profiles
+test~\eqref{eq:main} beyond the uniform case:
+
+\begin{center}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+$(D_0,\dots,D_N)$ & measured $d$ & Eq.~\eqref{eq:main}\\
+\midrule
+$(1,3,5,2,1)$ & 108 & 108\\
+$(1,3,5,4,2,1)$ & 207 & 207\\
+$(1,2,7,3,4,1)$ & 216 & 216\\
+$(1,4,4,6,3,2,1)$ & 324 & 324\\
+$(1,1,5,5,1,1)$ & 144 & 144\\
+$(1,2,3,3,3,2,1)$ & 108 & 108\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Bond profiles at the limit of condition~\eqref{eq:hyp}:
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+$N=4$, $(D_1,D_2,D_3)$ & bound on $D_2$ & measured $d$ & Eq.~\eqref{eq:main}\\
+\midrule
+$(10,15,10)$ & 19 & 2268 & 2268\\
+$(10,19,10)$ & 19 & 2916 & 2916\\
+$(10,25,10)$ & 19 & 3852 & 3888\\
+$(10,40,10)$ & 19 & 5877 & 6318\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The formula holds for all profiles that satisfy~\eqref{eq:hyp}, including the
+boundary case $D_2=19$, and fails for $D_2=25$ and $40$. Condition~\eqref{eq:hyp}
+is therefore needed.
+
+%=====================================================================
+\section{Open questions and next steps}
+
+\paragraph{1. Complete positivity.} The test channels are not required to be
+completely positive. For $N=3$, $\chi=2$, the nine undetermined numbers
+$\theta_\mu$ enter the PTM linearly, so the Choi matrix has the form
+$C(\theta)=C_0+\sum_\mu\theta_\mu C_\mu$. A physical channel requires
+$C(\theta)\succeq0$, which restricts $\theta$ to a convex set that can be
+computed by semidefinite programming. If the true channel has a strictly
+positive Choi matrix, this set contains a neighbourhood of the true $\theta$, so
+complete positivity alone cannot fix $\theta$. The size of the set has not been
+computed.
+
+\paragraph{2. Fitting three-qubit data.} Replace single-core updates by
+updates of two neighbouring cores at a time (two-site DMRG) and test
+convergence, using the fit residual as the convergence criterion (Result 5).
+
+\paragraph{3. A generator model.} Write
+$\E=\exp\big(\sum_iG_i+\sum_{i<j}G_{ij}\big)$, where $G_i$ is an SSP generator
+on qubit $i$ (9 parameters) and $G_{ij}$ acts on the two-body block of qubits
+$i,j$ (81 parameters). Then $\E$ is SSP, $\E^{-1}$ is obtained by changing the
+sign of the generators, and the model has $9N+81\binom N2$ parameters, one less
+than the number of two-qubit data (the entry $m_\emptyset=1$ is fixed). For
+diagonal generators the model reduces to the sparse Pauli--Lindblad model. The
+marginal of $\E$ on $\{i,j\}$ differs from $\exp(G_i+G_j+G_{ij})$ because the
+other generators also contribute, so the generators must be fitted to the
+data. Whether two-qubit data determine them can be tested with the method of
+Section~\ref{sec:method}. The MPO is then used to represent
+$\exp(\pm\sum G)$.
+
+\paragraph{4. Shot noise and model mismatch.} Add statistical noise to the
+marginals, generate data from channels outside the model class, and measure the
+residual noise $\eta$ of the learned inverse.
+
+%=====================================================================
+\begin{thebibliography}{9}
+\small
+\bibitem{tem} S.~Filippov \emph{et al.}, \emph{Scalable tensor-network error
+mitigation for near-term quantum computing}, arXiv:2307.11740.
+\bibitem{spl} E.~van~den~Berg, Z.~K.~Minev, A.~Kandala, K.~Temme,
+\emph{Probabilistic error cancellation with sparse Pauli--Lindblad models on
+noisy quantum processors}, Nat.\ Phys.\ \textbf{19}, 1116 (2023).
+\bibitem{cramer} M.~Cramer \emph{et al.}, \emph{Efficient quantum state
+tomography}, Nat.\ Commun.\ \textbf{1}, 149 (2010).
+\bibitem{baumgratz} T.~Baumgratz, D.~Gross, M.~Cramer, M.~B.~Plenio,
+\emph{Scalable reconstruction of density matrices}, Phys.\ Rev.\ Lett.\
+\textbf{111}, 020401 (2013).
+\end{thebibliography}
+
+\end{document}

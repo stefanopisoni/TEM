@@ -1,0 +1,346 @@
+"""Figures and LaTeX tables for ssp_results.pdf, from results/step0.json and
+results/step12.json.  Writes figures/*.pdf and results/tables.tex."""
+
+import json
+import os
+from collections import defaultdict
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt   # noqa: E402
+import numpy as np                # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIG = os.path.join(HERE, 'figures')
+RES = os.path.join(HERE, 'results')
+os.makedirs(FIG, exist_ok=True)
+
+C_ALS, C_CP, C_MODEL = '#8c8c8c', '#1F4E79', '#D55E00'
+C_A, C_FLOOR = '#7B3294', 'black'
+plt.rcParams.update({'font.size': 9, 'axes.titlesize': 9, 'legend.fontsize': 7.5,
+                     'figure.dpi': 150, 'axes.spines.top': False,
+                     'axes.spines.right': False})
+
+
+def load():
+    with open(os.path.join(RES, 'step12.json')) as f:
+        recs = json.load(f)
+    with open(os.path.join(RES, 'step0.json')) as f:
+        s0 = json.load(f)
+    return recs, s0
+
+
+def fam_label(r):
+    if r['family'] == 'markov':
+        return f"Markov $\\chi={r['kw']['chi']}$"
+    return {'product': 'product', 'burst': 'burst', 'spl': 'Pauli–Lindblad'}[r['family']]
+
+
+def setting(r):
+    kw = r['kw']
+    if r['family'] == 'burst':
+        return (fam_label(r), f"$a={kw['a']}$, $b={kw['b']}$")
+    return (fam_label(r), kw.get('eps'))
+
+
+def errs(rs, which):
+    """Per-fit channel errors for a list of records."""
+    out = []
+    for r in rs:
+        if which == 'als':
+            out += [f['error'] for f in r['fits']]
+        elif which == 'cp':
+            out += [f['cp_fit']['error'] for f in r['fits'] if 'cp_fit' in f]
+        elif which == 'model' and 'model' in r:
+            out.append(r['model']['error'])
+    return np.array(out)
+
+
+def etas(rs, which, cf):
+    out = []
+    for r in rs:
+        key = str(r['chi'] + cf)
+        if which == 'floor':
+            out.append(r['eta_floor'][key])
+        elif which == 'A':
+            out += [v['eta'] for v in r['route_a'][key]]
+        elif which == 'B_als':
+            out += [f['eta_B'][key] for f in r['fits']]
+        elif which == 'B_cp':
+            out += [f['cp_fit']['eta_B'][key] for f in r['fits'] if 'cp_fit' in f]
+        elif which == 'B_model' and 'model' in r:
+            out.append(r['model']['eta_B'][key])
+    a = np.array(out, dtype=float)
+    return a[np.isfinite(a)]
+
+
+def clip(a, lo=1e-16):
+    return np.maximum(a, lo)
+
+
+# --- figure 1: Step 1 errors by family ---------------------------------------
+def fig_step1_families(recs):
+    main = [r for r in recs if r['group'] == 'main']
+    fams = ['product', 'Markov $\\chi=2$', 'Markov $\\chi=3$', 'burst', 'Pauli–Lindblad']
+    by = defaultdict(list)
+    for r in main:
+        by[fam_label(r)].append(r)
+    fig, ax = plt.subplots(figsize=(6.3, 2.8))
+    rng = np.random.default_rng(0)
+    for i, fam in enumerate(fams):
+        for k, (which, col, lab, mk) in enumerate([('als', C_ALS, 'ALS (unconstrained)', 'o'),
+                                                   ('cp', C_CP, 'ALS + CP repair', 's'),
+                                                   ('model', C_MODEL, 'hidden-Markov model', '^')]):
+            e = clip(errs(by[fam], which))
+            if len(e) == 0:
+                continue
+            x = i + (k - 1) * 0.25 + rng.uniform(-0.06, 0.06, len(e))
+            ax.scatter(x, e, s=9, color=col, marker=mk, alpha=0.75,
+                       label=lab if i == 1 else None, linewidths=0)
+    ax.axhline(1, color='k', lw=0.6, ls=':')
+    ax.text(-0.35, 1.4, r'$e=1$', fontsize=7, ha='left', va='bottom')
+    ax.set_yscale('log')
+    ax.set_xticks(range(len(fams)))
+    ax.set_xticklabels(fams)
+    ax.set_ylabel(r'channel error $\|\hat E-E\|_F/\|E-I\|_F$')
+    ax.set_ylim(1e-16, 1e2)
+    ax.legend(loc='center left', bbox_to_anchor=(0.0, 0.40), ncol=3, frameon=False)
+    fig.tight_layout()
+    fig.savefig(os.path.join(FIG, 'step1_families.pdf'))
+    plt.close(fig)
+
+
+# --- figure 2: Step 1 errors against noise strength --------------------------
+def fig_step1_eps(recs):
+    main = [r for r in recs if r['group'] == 'main' and r['family'] in ('markov', 'spl')]
+    panels = ['Markov $\\chi=2$', 'Markov $\\chi=3$', 'Pauli–Lindblad']
+    fig, axes = plt.subplots(1, 3, figsize=(6.6, 2.4), sharey=True)
+    for ax, fam in zip(axes, panels):
+        rs = [r for r in main if fam_label(r) == fam]
+        eps = sorted({r['kw']['eps'] for r in rs})
+        for which, col, lab, mk in [('als', C_ALS, 'ALS', 'o'), ('cp', C_CP, 'ALS + CP', 's'),
+                                    ('model', C_MODEL, 'model', '^')]:
+            med, lo, hi, xs = [], [], [], []
+            for e in eps:
+                v = clip(errs([r for r in rs if r['kw']['eps'] == e], which))
+                if len(v) == 0:
+                    continue
+                xs.append(e)
+                med.append(np.median(v))
+                lo.append(v.min())
+                hi.append(v.max())
+            if xs:
+                ax.plot(xs, med, marker=mk, color=col, ms=4, lw=1, label=lab)
+                ax.fill_between(xs, lo, hi, color=col, alpha=0.15, lw=0)
+        ax.set_xscale('log')
+        ax.set_yscale('log')
+        ax.set_title(fam)
+        ax.set_xlabel(r'noise strength $\varepsilon$')
+        ax.axhline(1, color='k', lw=0.6, ls=':')
+    axes[0].set_ylabel('channel error')
+    axes[0].legend(frameon=False, loc='center left', bbox_to_anchor=(0.0, 0.42))
+    axes[0].set_ylim(1e-16, 1e2)
+    fig.tight_layout()
+    fig.savefig(os.path.join(FIG, 'step1_eps.pdf'))
+    plt.close(fig)
+
+
+# --- figure 3: where the error sits, by Pauli weight -------------------------
+def fig_sectors(recs):
+    sel = [r for r in recs if r['group'] == 'main' and r['family'] in ('markov', 'spl')
+           and r['kw'].get('eps') == 0.05]
+    panels = ['Markov $\\chi=2$', 'Markov $\\chi=3$', 'Pauli–Lindblad']
+    fig, axes = plt.subplots(1, 3, figsize=(6.6, 2.2), sharey=True)
+    for ax, fam in zip(axes, panels):
+        rs = [r for r in sel if fam_label(r) == fam]
+        a = np.array([f['sectors'] for r in rs for f in r['fits']])
+        c = np.array([f['cp_fit']['sectors'] for r in rs for f in r['fits']])
+        w = np.arange(a.shape[1])
+        ax.bar(w - 0.2, clip(np.median(a, 0)), 0.4, color=C_ALS, label='ALS')
+        ax.bar(w + 0.2, clip(np.median(c, 0)), 0.4, color=C_CP, label='ALS + CP')
+        ax.set_yscale('log')
+        ax.set_xticks(w)
+        ax.set_xlabel('Pauli weight $w$ of the sector')
+        ax.set_title(fam + r', $\varepsilon=0.05$')
+        ax.set_ylim(1e-17, 1e1)
+    axes[0].set_ylabel('error in sector / $\\|E-I\\|_F$')
+    axes[0].legend(frameon=False, loc='upper left')
+    fig.tight_layout()
+    fig.savefig(os.path.join(FIG, 'step1_sectors.pdf'))
+    plt.close(fig)
+
+
+# --- figure 4: Step 2 residual noise against noise strength ------------------
+def fig_step2(recs):
+    main = [r for r in recs if r['group'] == 'main' and r['family'] in ('markov', 'spl')]
+    panels = ['Markov $\\chi=2$', 'Markov $\\chi=3$', 'Pauli–Lindblad']
+    curves = [('floor', 0, C_FLOOR, '--', '', r'exact $E^{-1}$, bond $\chi$'),
+              ('floor', 2, C_FLOOR, '-', '', r'exact $E^{-1}$, bond $\chi+2$'),
+              ('A', 0, C_A, '--', 'v', r'route A, bond $\chi$'),
+              ('A', 2, C_A, '-', 'v', r'route A, bond $\chi+2$'),
+              ('B_als', 2, C_ALS, '-', 'o', r'route B from ALS'),
+              ('B_cp', 2, C_CP, '-', 's', r'route B from ALS + CP'),
+              ('B_model', 2, C_MODEL, '-', '^', r'route B from model')]
+    fig, axes = plt.subplots(1, 3, figsize=(6.6, 2.7), sharey=True)
+    for ax, fam in zip(axes, panels):
+        rs = [r for r in main if fam_label(r) == fam]
+        eps = sorted({r['kw']['eps'] for r in rs})
+        for which, cf, col, ls, mk, lab in curves:
+            xs, med = [], []
+            for e in eps:
+                v = etas([r for r in rs if r['kw']['eps'] == e], which, cf)
+                if len(v):
+                    xs.append(e)
+                    med.append(np.median(v))
+            if xs:
+                ax.plot(xs, clip(np.array(med)), ls=ls, marker=mk or None, ms=3.5,
+                        color=col, lw=1, label=lab)
+        ax.axhline(1, color='k', lw=0.6, ls=':')
+        ax.set_xscale('log')
+        ax.set_yscale('log')
+        ax.set_title(fam)
+        ax.set_xlabel(r'noise strength $\varepsilon$')
+    axes[0].set_ylabel(r'residual noise $\eta$')
+    axes[0].set_ylim(1e-16, 1e2)
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc='lower center', ncol=4, frameon=False)
+    fig.tight_layout(rect=(0, 0.17, 1, 1))
+    fig.savefig(os.path.join(FIG, 'step2_eta.pdf'))
+    plt.close(fig)
+
+
+# --- figure 5: scaling of the model with N -----------------------------------
+def fig_scaling(recs):
+    sc = [r for r in recs if r['group'] == 'scaling']
+    fams = sorted({fam_label(r) for r in sc})
+    fig, axes = plt.subplots(1, 2, figsize=(6.4, 2.4))
+    cols = {'Markov $\\chi=2$': '#1b9e77', 'Markov $\\chi=3$': '#d95f02', 'burst': '#7570b3'}
+    for fam in fams:
+        rs = [r for r in sc if fam_label(r) == fam]
+        ns = sorted({r['n'] for r in rs})
+        em = [np.median(clip(np.array([r['model']['error'] for r in rs if r['n'] == n]))) for n in ns]
+        ea = [np.median(clip(errs([r for r in rs if r['n'] == n], 'als'))) for n in ns]
+        ts = [np.median([r['model']['seconds'] for r in rs if r['n'] == n]) for n in ns]
+        axes[0].plot(ns, em, marker='^', color=cols.get(fam), lw=1, ms=4, label=f'{fam}, model')
+        axes[0].plot(ns, ea, marker='o', color=cols.get(fam), lw=1, ms=4, ls='--', label=f'{fam}, ALS')
+        axes[1].plot(ns, ts, marker='^', color=cols.get(fam), lw=1, ms=4, label=fam)
+    axes[0].set_yscale('log')
+    axes[0].axhline(1, color='k', lw=0.6, ls=':')
+    axes[0].set_xlabel('number of qubits $N$')
+    axes[0].set_ylabel('channel error')
+    axes[0].set_ylim(1e-16, 1e2)
+    axes[0].legend(frameon=False, fontsize=6, ncol=2, loc='center left')
+    axes[1].set_xlabel('number of qubits $N$')
+    axes[1].set_ylabel('model fit time (s, 1 core)')
+    axes[1].set_yscale('log')
+    axes[1].legend(frameon=False)
+    fig.tight_layout()
+    fig.savefig(os.path.join(FIG, 'scaling.pdf'))
+    plt.close(fig)
+
+
+# --- LaTeX tables -------------------------------------------------------------
+def sci(x, digits=1):
+    if x is None or not np.isfinite(x):
+        return '--'
+    if x < 0:
+        return sci(-x, digits).replace('$', '$-', 1) if -x >= 1e-14 else r'$>-10^{-14}$'
+    if x < 1e-14:
+        return r'$<10^{-14}$'
+    m, e = f'{x:.{digits}e}'.split('e')
+    return f'${m}\\times10^{{{int(e)}}}$'
+
+
+def tables(recs, s0):
+    out = []
+    # step 1 + step 2 summary per setting, N = 4
+    main = [r for r in recs if r['group'] == 'main']
+    order = ['product', 'Markov $\\chi=2$', 'Markov $\\chi=3$', 'burst', 'Pauli–Lindblad']
+    keys = sorted({setting(r) for r in main},
+                  key=lambda k: (order.index(k[0]), str(k[1])))
+    rows1, rows2 = [], []
+    for k in keys:
+        rs = [r for r in main if setting(r) == k]
+        chi = rs[0]['chi']
+        par = k[1] if isinstance(k[1], str) else f'$\\varepsilon={k[1]}$'
+        md = lambda a: float(np.median(a)) if len(a) else None   # noqa: E731
+        cpv = [f['cp'] for r in rs for f in r['fits']]
+        rows1.append(f"{k[0]} & {par} & {chi} & {sci(md(errs(rs, 'als')))} & "
+                     f"{sci(min(cpv))} & {sci(md(errs(rs, 'cp')))} & "
+                     f"{sci(md(errs(rs, 'model')))}\\\\")
+        rows2.append(f"{k[0]} & {par} & {sci(md(etas(rs, 'floor', 0)))} & "
+                     f"{sci(md(etas(rs, 'floor', 2)))} & {sci(md(etas(rs, 'A', 2)))} & "
+                     f"{sci(md(etas(rs, 'B_als', 2)))} & {sci(md(etas(rs, 'B_cp', 2)))} & "
+                     f"{sci(md(etas(rs, 'B_model', 2)))}\\\\")
+    out.append('% table: step 1\n' + '\n'.join(rows1))
+    out.append('% table: step 2\n' + '\n'.join(rows2))
+
+    # N = 5 check
+    n5 = [r for r in recs if r['group'] == 'n5']
+    rows = []
+    for e in sorted({r['kw']['eps'] for r in n5}):
+        rs = [r for r in n5 if r['kw']['eps'] == e]
+        rows.append(f"$\\varepsilon={e}$ & {len(errs(rs, 'als'))} & "
+                    f"{sci(np.median(errs(rs, 'als')))} & {sci(np.median(errs(rs, 'cp')))} & "
+                    f"{sci(np.max(errs(rs, 'cp')))} & {sci(np.median(etas(rs, 'B_cp', 2)))}\\\\")
+    out.append('% table: n5\n' + '\n'.join(rows))
+
+    # scaling
+    sc = [r for r in recs if r['group'] == 'scaling']
+    rows = []
+    for fam in ['Markov $\\chi=2$', 'Markov $\\chi=3$', 'burst']:
+        for n in sorted({r['n'] for r in sc}):
+            rs = [r for r in sc if fam_label(r) == fam and r['n'] == n]
+            if not rs:
+                continue
+            rows.append(f"{fam} & {n} & {rs[0]['model']['n_params']} & "
+                        f"{sci(np.median([r['model']['residual'] for r in rs]))} & "
+                        f"{sci(np.median([r['model']['error'] for r in rs]))} & "
+                        f"{sci(np.median(etas(rs, 'B_model', 2)))} & "
+                        f"{sci(np.median(etas(rs, 'floor', 2)))} & "
+                        f"{sci(np.median(errs(rs, 'als')))} & "
+                        f"{np.median([r['model']['seconds'] for r in rs]):.0f}\\\\")
+    out.append('% table: scaling\n' + '\n'.join(rows))
+
+    # step 0
+    rows = [f"{d['family']} & {d['n']} & {d['n_eff']} & {d['deficiency']} & {d['formula']}\\\\"
+            for d in s0['deficiency']]
+    out.append('% table: deficiency\n' + '\n'.join(rows))
+    rows = [f"{d['family']} & {d['ranks']} & {d['ranks_vacuum']} & {d['bonds']}\\\\"
+            .replace('[', '(').replace(']', ')') for d in s0['hankel']]
+    out.append('% table: hankel\n' + '\n'.join(rows))
+    def cp_name(d):
+        return d['family'] + (' $\\chi=%d$' % d['chi'] if 'chi' in d else '')
+
+    rows = [f"{cp_name(d)} & {d['eps'] if d['eps'] else '--'} & "
+            f"{sci(d['min'])} & {sci(d['max'])}\\\\" for d in s0['cp']]
+    out.append('% table: cp\n' + '\n'.join(rows))
+    rows = [f"{d['chi']} & {d['n']} & {d['eps']} & {d['n_params']} & {d['n_data']} & {sci(d['sv_min'])}\\\\"
+            for d in s0['markov_model']]
+    out.append('% table: markov model\n' + '\n'.join(rows))
+    rows = [f"{d['n']} & {d['n_params']} & {d['n_data']} & {d['n_zero']}\\\\" for d in s0['edge_model']]
+    out.append('% table: edge model\n' + '\n'.join(rows))
+
+    with open(os.path.join(RES, 'tables.tex'), 'w') as f:
+        f.write('\n\n'.join(out) + '\n')
+    # one file per table, for \\input in ssp_results.tex
+    for block in out:
+        head, body = block.split('\n', 1)
+        name = head.replace('% table: ', '').replace(' ', '_')
+        with open(os.path.join(RES, f'table_{name}.tex'), 'w') as f:
+            f.write(body + '\n')
+
+
+def main():
+    recs, s0 = load()
+    fig_step1_families(recs)
+    fig_step1_eps(recs)
+    fig_sectors(recs)
+    fig_step2(recs)
+    if any(r['group'] == 'scaling' for r in recs):
+        fig_scaling(recs)
+    tables(recs, s0)
+
+
+if __name__ == '__main__':
+    main()

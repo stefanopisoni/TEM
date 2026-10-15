@@ -1,0 +1,524 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue!50!black]{hyperref}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{caption}
+
+\definecolor{accent}{HTML}{1F4E79}
+\titleformat{\section}{\large\bfseries\color{accent}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.6em}{}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\color{accent} SSP learning: results of Steps 1 and 2}
+\fancyhead[R]{\small\color{accent} 15 October 2026}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+
+\newcommand{\supp}{\operatorname{supp}}
+\newcommand{\Tr}{\operatorname{Tr}}
+\newcommand{\Id}{I}
+% the primitive \input expands inside tabular, LaTeX's \input does not
+\makeatletter\newcommand{\tabinput}[1]{\@@input #1 }\makeatother
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\color{accent} Learning physical SSP noise from\\[3pt]
+two-qubit marginals}\\[6pt]
+{\large Steps 1 and 2 of the revised plan: methods and results}\\[4pt]
+{\small TEM project, code in \texttt{ssp\_learning/} \quad$\cdot$\quad 15 October 2026}
+\end{center}
+\vspace{2pt}\hrule\vspace{10pt}
+
+\section*{Summary}
+
+This report presents Steps 1 and 2 of the revised learning plan
+\cite{review}, run on noise channels that are completely positive and trace
+preserving (CPTP) by construction. The data are the exact two-qubit marginals;
+shot noise (Step~3) is not included.
+\begin{enumerate}
+\item For all four families of physical noise, the two-qubit data determine the
+bond dimension and leave exactly $9(\chi-1)^2(N-2)$ MPO parameters
+undetermined, the same count as for the unphysical test channels of the
+status report \cite{status}.
+\item An unconstrained MPO fit (ALS) reproduces the data and returns a wrong
+channel: the channel error ranges from $0.4\%$ to $1800\%$ of the noise, and
+all 168 fits to correlated noise violate complete positivity.
+\item Moving the same fits along the undetermined directions until they are
+completely positive (\emph{CP repair}) reduces the error by a median factor of
+190, to $0.001$--$2\%$ of the noise for Markov noise, $1$--$8\%$ for
+correlated bursts and $0.4$--$4\%$ for Pauli--Lindblad noise with rotations.
+\item A hidden-Markov model that is CPTP for every parameter value has no
+undetermined parameters. It recovers the Markov, burst and product channels to
+round-off error (40 of 44 fits below $10^{-12}$, the other four below
+$10^{-5}$), up to $N=10$ qubits.
+\item Step 2: fitting the inverse to inverted marginals (route A, the June
+plan) fails like the unconstrained fit (median residual noise $\eta\approx0.7$).
+Inverting the Step-1 estimate (route B) inherits its accuracy: median
+$\eta=0.7\%$ after CP repair, and the truncation floor of the exact inverse
+with the hidden-Markov model.
+\end{enumerate}
+%=====================================================================
+\section{What was tested}
+\label{sec:plan}
+
+$E$ is the Pauli transfer matrix (PTM) of an $N$-qubit SSP channel, written
+as an MPO of bond dimension $\chi$; $m(E)$ are its two-qubit data, the blocks
+of $E$ on Pauli strings of weight at most two ($1+9N+81\binom N2$ numbers). The
+data are exact; shot noise (Step~3) is not included. The revised plan
+\cite{review} has three parts.
+
+\begin{description}[leftmargin=1.2em,itemsep=4pt]
+\item[Step 0 (identifiability).] For each family of test channels, count the
+MPO parameters that the data leave undetermined, before any fit.
+\item[Step 1 (learn $E$).] Fit an estimate $\hat E$ to $m(E)$ with three
+methods (Section~\ref{sec:learners}) and measure the \emph{channel error}
+\[
+e=\frac{\|\hat E-E\|_F}{\|E-\Id\|_F}.
+\]
+$e=1$ means the estimate is as far from the truth as the identity channel.
+\item[Step 2 (learn $E^{-1}$).] Build an MPO $\hat F$ of bond dimension
+$\chi_F\in\{\chi,\chi+2\}$ approximating $E^{-1}$ and measure the
+\emph{residual noise}
+\[
+\eta=\frac{\|\hat FE-\Id\|_F}{\|E-\Id\|_F}.
+\]
+$\eta=0$ removes all noise; $\eta=1$ is equivalent to no mitigation.
+\end{description}
+Figure~\ref{fig:marginal} recalls how the data are obtained from the MPO.
+All norms are computed on the MPOs, without forming $4^N\times4^N$ matrices,
+by bringing the difference MPO to canonical form (accurate to
+$10^{-12}$ relative to the noise).
+
+%=====================================================================
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/marginal_diagram.pdf}
+\caption{How the two-qubit data are obtained from the MPO: every qubit outside
+the pair is fixed to the identity Pauli on both legs, and its core reduces to
+the vacuum block $T_q$. A step-by-step derivation with examples is in
+Ref.~\cite{explained}.}
+\label{fig:marginal}
+\end{figure}
+
+%=====================================================================
+\section{Test channels}
+\label{sec:channels}
+
+All test channels are completely positive and trace preserving (CPTP) by
+construction. They are built from \emph{local unital channels}: a Pauli channel
+with error probabilities $p_X,p_Y,p_Z$, followed by a rotation $R\in SO(3)$,
+\[
+E_{\rm loc}=\begin{pmatrix}1&0\\0&R\end{pmatrix}
+\mathrm{diag}(1,\lambda_X,\lambda_Y,\lambda_Z),\qquad
+\lambda_X=1-2(p_Y+p_Z),\ \text{and cyclically}.
+\]
+Unless stated otherwise, $p_X,p_Y,p_Z$ are drawn uniformly from
+$[0,\varepsilon]$ and the rotation vector has Gaussian components of standard
+deviation $\varepsilon$ (radians).
+
+\begin{description}[leftmargin=1.2em,itemsep=4pt]
+\item[Product ($\chi=1$).] One local channel per qubit.
+\item[Hidden Markov ($\chi=2,3$).] A classical hidden variable
+$k_q\in\{1,\dots,\chi\}$ runs along the chain as a Markov chain, with initial
+distribution $\pi$ and transition matrices $P_q=(1-\gamma)\Id+\gamma D_q$
+($\gamma=0.3$, rows of $D_q$ random probability vectors). Qubit $q$ receives
+the local channel $E_q^{(k_q)}$:
+\[
+E=\sum_{k_1,\dots,k_N}\pi(k_1)\prod_{q=2}^NP_q(k_q|k_{q-1})\;
+E_1^{(k_1)}\otimes\cdots\otimes E_N^{(k_N)}.
+\]
+This is a convex combination of products of CPTP maps, hence CPTP, and an
+MPO with cores $A_q[l,r]=P_q(r|l)\,E_q^{(r)}$ and bond dimension $\chi$. It
+models noise driven by a fluctuating classical environment with a finite
+correlation length.
+\item[Correlated bursts ($\chi=2$).] A hidden chain with a quiet state
+(local noise with $\varepsilon=0.02$) and a burst state (local noise with
+$\varepsilon=0.2$). A burst starts with probability $a$ and ends with
+probability $b$ from one qubit to the next; $(a,b)\in\{(0.02,0.3),(0.05,0.1)\}$.
+High-weight errors are much more likely than in the Markov family.
+\item[Pauli--Lindblad with rotations ($\chi=4$).] Sparse Pauli--Lindblad
+noise with a rate for each single-qubit Pauli (uniform in $[0,\varepsilon]$)
+and for each of the nine two-qubit Paulis on every nearest-neighbour pair
+(uniform in $[0,\varepsilon/9]$), followed by a rotation on every qubit. The
+Pauli fidelities factorise into nearest-neighbour terms, which gives an MPO of
+bond dimension 4. This is the sparse Pauli--Lindblad model used to learn noise
+for error mitigation \cite{spl}, with coherent errors added.
+\end{description}
+
+The main grid has $N=4$, $\varepsilon\in\{0.01,0.02,0.05,0.1\}$ and four
+random channels per setting. Smaller groups test $N=5$ and $N=4$--$10$.
+
+%=====================================================================
+\section{Learning methods}
+\label{sec:learners}
+
+\paragraph{Unconstrained MPO fit (ALS).} An SSP MPO of bond dimension $\chi$
+with all core entries free. Alternating least squares (up to 100 sweeps)
+followed by a Gauss--Newton refinement of all cores together, with the exact
+Jacobian; up to five random starts until the data residual is below
+$10^{-10}$. Three independent fits per channel. This is Step~1 of the June
+plan.
+
+\paragraph{ALS followed by a positivity repair (ALS + CP).} For a bulk core
+$q$ with vacuum vectors $\ell_q$, $r_q$, the changes
+$B_q[\mu]\to B_q[\mu]+\Delta_\mu$ with $\ell_q\Delta_\mu=0$ and
+$\Delta_\mu r_q=0$ leave every two-qubit datum unchanged
+\cite[Sec.~5]{status}. Along these \emph{blind directions} the Choi matrix
+$C(E)=2^{-N}\sum_{ab}E_{ab}\sigma_a\otimes\sigma_b^T$ moves on an affine
+subspace. The repair minimises $\|C_-\|_F^2$, the squared distance of $C$ to
+the cone of positive semidefinite matrices ($C_-$ is the negative part of
+$C$), over the blind directions of one core at a time. Each one-core problem
+is convex and smooth and is solved by L-BFGS; cores are swept back and forth
+until $\|C_-\|_F/\|C\|_F<10^{-12}$, at most 30 times. The data are untouched, so the result is a
+CPTP channel with the measured marginals. The Choi matrix is formed densely,
+which limits this method to $N\le5$.
+
+\paragraph{Hidden-Markov model.} The family of channels in the Markov test
+family, used as a learning model: initial distribution, transition matrices
+and one local unital channel per hidden state and qubit, parametrised by
+unconstrained reals (softmax logits and rotation vectors). Every parameter
+value gives a CPTP channel, so complete positivity is imposed without
+constraints, and nothing of size $4^N$ is formed. The model has
+$(\chi-1)+(N-1)\chi(\chi-1)+6N\chi$ parameters. It is fitted by trust-region
+least squares with a finite-difference Jacobian from four random
+near-identity starts. It is used for the product, Markov and burst families.
+
+\paragraph{Inverses (Step 2).} The exact inverse of an MPO is computed by the
+Newton--Schulz iteration $X\leftarrow X(2\Id-EX)$ from $X=\Id$, compressing
+after every product; the residual $\Id-EX$ is squared at every step. Three
+estimates of $E^{-1}$ are compared, each truncated to bond dimension $\chi_F$
+by optimal (Frobenius) truncation:
+\begin{itemize}
+\item \emph{floor}: the exact $E^{-1}$, the best possible at bond $\chi_F$;
+\item \emph{route A} (the June plan): invert each block of the data,
+$(E^{-1})_S=(E_S)^{-1}$ \cite{review}, and fit an unconstrained MPO of bond
+$\chi_F$ to the inverted data (two fits per channel);
+\item \emph{route B}: invert a Step-1 estimate $\hat E$ (from ALS, ALS + CP, or
+the model).
+\end{itemize}
+
+%=====================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Step 0: what the two-qubit data determine}
+
+\paragraph{The test channels are physical.} Ratio of the smallest to the
+largest eigenvalue of the Choi matrix at $N=4$, extremes over five channels
+per row:
+\begin{center}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+channels & $\varepsilon$ & $\lambda_{\min}/\lambda_{\max}$\\
+\midrule
+$I+\varepsilon R$ (status report, $\chi=2,3$) & 0.02 & $-3.5\times10^{-7}$ to $-4.9\times10^{-8}$\\
+ & 0.05 & $-3.1\times10^{-5}$ to $-1.6\times10^{-6}$\\
+ & 0.15 & $-2.0\times10^{-3}$ to $-1.7\times10^{-4}$\\
+\midrule
+product, Markov, burst, Pauli--Lindblad & 0.02--0.15 & $+1.5\times10^{-11}$ to $+2.1\times10^{-4}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+The new families are CPTP; their smallest Choi eigenvalues are tiny, because
+weak local noise makes errors of high weight improbable.
+
+\paragraph{Bond dimension and undetermined parameters.} The rank of the
+two-qubit Hankel matrix \cite[Sec.~5]{status} equals the bond dimension at
+every cut ($N=6$, all families). The number of MPO parameters left
+undetermined by the two-qubit data (exact Jacobian rank) is
+\begin{center}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+family & $\chi$ & $N=4$ & $N=5$ & $N=6$\\
+\midrule
+product & 1 & 0 & 0 & 0\\
+Markov, burst & 2 & 18 & 27 & 36\\
+Markov & 3 & 72 & 108 & 144\\
+Pauli--Lindblad & 4 & 162 & 243 & 324\\
+\midrule
+$9(\chi-1)^2(N-2)$ & & \multicolumn{3}{c}{equal in every case}\\
+\bottomrule
+\end{tabular}
+\end{center}
+Complete positivity of the true channel does not change the count: the
+undetermined directions are a property of the MPO parametrisation.
+
+\paragraph{The hidden-Markov model is identifiable.} For the model of
+Section~\ref{sec:learners}, the smallest singular value of the
+column-normalised Jacobian of the map from parameters to data is
+\begin{center}
+\small
+\begin{tabular}{@{}ccccccc@{}}
+\toprule
+$\chi$ & $N$ & parameters & data & $\varepsilon=0.02$ & $\varepsilon=0.05$ & $\varepsilon=0.2$\\
+\midrule
+2 & 4 & 55 & 523 & $5.0\times10^{-5}$ & $7.4\times10^{-5}$ & $5.8\times10^{-3}$\\
+2 & 8 & 111 & 2341 & $9.1\times10^{-6}$ & $1.2\times10^{-4}$ & $1.8\times10^{-3}$\\
+3 & 4 & 92 & 523 & $4.3\times10^{-5}$ & $1.1\times10^{-4}$ & $2.0\times10^{-3}$\\
+3 & 8 & 188 & 2341 & $1.3\times10^{-5}$ & $9.2\times10^{-6}$ & $8.9\times10^{-4}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+(finite differences, accurate to about $10^{-9}$; $N=6$ gives similar values).
+No singular value vanishes, so the data determine every parameter. The
+smallest ones decrease with the noise strength: for weak noise the hidden
+states produce nearly identical local channels, and the transition
+probabilities between them are hard to see. These directions will be the most
+sensitive to shot noise. The edge-emission variant of the model, needed to
+represent Pauli--Lindblad noise, is not identifiable: 162 of its 351
+parameters at $N=4$ (205 of 459 at $N=5$) are undetermined. It is not used.
+
+\subsection{Step 1: learning the channel}
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/step1_families.pdf}
+\caption{Channel error of every Step-1 fit at $N=4$, grouped by noise family
+(all noise strengths pooled; three ALS fits per channel, four channels per
+setting). ALS: unconstrained MPO fit. ALS + CP repair: the same fits moved
+along the undetermined directions until completely positive. Hidden-Markov
+model: CPTP by construction, used for all families except Pauli--Lindblad. Errors
+below $10^{-15}$ are drawn at $10^{-16}$.}
+\label{fig:families}
+\end{figure}
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/step1_eps.pdf}
+\caption{Channel error against noise strength at $N=4$: median (line) and
+range (band) over 12 fits per point (4 for the model).}
+\label{fig:eps}
+\end{figure}
+
+\paragraph{Unconstrained fit.} All fits reproduce the data: the relative data
+residual is below $10^{-10}$ for 191 of 198 fits and at most
+$2\times10^{-6}$. The channel errors are large and erratic, between $0.004$
+and $18$, with medians from $0.05$ to $3.3$ per setting (Table~\ref{tab:step1},
+Figs.~\ref{fig:families} and~\ref{fig:eps}). Every fit to correlated noise
+violates complete positivity, with $\lambda_{\min}/\lambda_{\max}$ down to
+$-1.3$. For the product channel ($\chi=1$, nothing undetermined) the fit is
+exact.
+
+\paragraph{CP repair.} The repaired fits are CPTP and reproduce the same data.
+Their errors are $1.4\times10^{-5}$--$0.017$ for Markov noise, growing with the
+noise strength; $0.012$--$0.078$ for bursts; and $0.004$--$0.043$ for
+Pauli--Lindblad noise with rotations. The median improvement over the
+unconstrained fit is a factor 190. Bursts make high-weight errors likely, so
+positivity constrains the high-weight part of the channel less, as anticipated
+in Ref.~\cite{review}. In 15 of 198 cases the repair stopped after 30 sweeps
+with a data residual up to $2\times10^{-6}$ or a negative Choi part up to
+$3\times10^{-6}$; their errors lie in the same range as the others. The same
+method at $N=5$ (Markov, $\chi=2$, three channels with three fits each) gives
+\begin{center}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+& fits & median $e$, ALS & median $e$, ALS + CP & largest $e$, ALS + CP & median $\eta$, route B\\
+\midrule
+\tabinput{results/table_n5.tex}
+\bottomrule
+\end{tabular}
+\end{center}
+which is in line with $N=4$.
+
+\paragraph{Hidden-Markov model.} 40 of the 44 fits recover the channel to
+round-off ($e<10^{-12}$). The other four (Markov $\chi=3$ at small
+$\varepsilon$) stopped at $e$ between $5\times10^{-7}$ and $7\times10^{-6}$,
+along the weakly determined directions of Step~0.
+
+\begin{table}[!htb]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+family & setting & $\chi$ & $e$, ALS & $\min\lambda_{\min}/\lambda_{\max}$, ALS & $e$, ALS + CP & $e$, model\\
+\midrule
+\tabinput{results/table_step_1.tex}
+\bottomrule
+\end{tabular}}
+\caption{Step 1 at $N=4$: median channel error $e$ per setting, and the most
+negative Choi eigenvalue ratio among the unconstrained fits. ``--'': not
+applicable.}
+\label{tab:step1}
+\end{table}
+
+\paragraph{Where the error sits.} Figure~\ref{fig:sectors} splits $\hat E-E$
+into the blocks of Pauli weight $w$. In both fits the error is at round-off
+for $w\le2$, the blocks contained in the data, and the whole error sits in
+$w=3,4$. Positivity reduces the error in these blocks by one to three orders
+of magnitude.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/step1_sectors.pdf}
+\caption{Error of $\hat E$ in each block of Pauli weight $w$, relative to
+$\|E-I\|_F$ (median over 12 fits, $N=4$, $\varepsilon=0.05$).}
+\label{fig:sectors}
+\end{figure}
+
+\subsection{Step 2: learning the inverse}
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/step2_eta.pdf}
+\caption{Residual noise $\eta$ after mitigation with the estimated inverse,
+$N=4$, median over the fits of each setting. Route B from the model coincides
+with the exact inverse at bond $\chi+2$. For Pauli--Lindblad noise the exact
+inverse has bond dimension 4, so both floors are at round-off.}
+\label{fig:step2}
+\end{figure}
+
+\begin{table}[!htb]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+& & \multicolumn{2}{c}{exact $E^{-1}$} & route A & \multicolumn{3}{c}{route B, from}\\
+family & setting & bond $\chi$ & bond $\chi+2$ & bond $\chi+2$ & ALS & ALS + CP & model\\
+\midrule
+\tabinput{results/table_step_2.tex}
+\bottomrule
+\end{tabular}}
+\caption{Step 2 at $N=4$: median residual noise $\eta$. Route B estimates are
+truncated to bond $\chi+2$.}
+\label{tab:step2}
+\end{table}
+
+\paragraph{Floor.} The exact inverse truncated to the bond dimension of $E$
+leaves $\eta$ between $3\times10^{-13}$ and $3\times10^{-3}$ (largest for
+bursts); with two extra bonds, at most $7\times10^{-5}$.
+
+\paragraph{Route A.} The fits reproduce the inverted data, and the residual
+noise is as erratic as the Step-1 error of the unconstrained fit: median
+$\eta=0.68$ at bond $\chi$ and $0.79$ at bond $\chi+2$, range $0.001$--$34$.
+This confirms numerically that Steps 1 and 2 of the June plan are the same
+identifiability problem \cite{review}. The product channel shows the role of
+the bond dimension: at bond 1 route A is exact, and at bond 3 the extra bonds
+create undetermined directions and $\eta$ jumps to $1.2$ and $36$.
+
+\paragraph{Route B.} Inverting an estimate transfers its error to the inverse,
+$\eta\approx e$ (the ratio $\eta/e$ is between 1.1 and 3.3 for the repaired
+fits). From the unconstrained fit, median $\eta=0.78$; from the repaired fit,
+median $\eta=6.6\times10^{-3}$ (at most $0.15$, for bursts); from the
+hidden-Markov model, $\eta$ equals the floor.
+
+\subsection{Larger systems}
+
+The CP repair forms the $4^N\times4^N$ Choi matrix and is limited to $N\le5$.
+The hidden-Markov model never forms it. Figure~\ref{fig:scaling} and
+Table~\ref{tab:scaling} show the model up to $N=10$: the channel error stays at
+round-off and route B reaches the floor of the exact inverse, while the
+unconstrained fit stays wrong at every $N$. The fit time (one core,
+finite-difference Jacobian) grows from seconds to two minutes for $\chi=2$ and
+to 52 minutes for $\chi=3$ at $N=8$.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/scaling.pdf}
+\caption{Hidden-Markov model against the number of qubits ($\varepsilon=0.05$
+for Markov noise; median over three channels). Left: channel error of the
+model and of the unconstrained fit. Right: model fit time.}
+\label{fig:scaling}
+\end{figure}
+
+\begin{table}[!htb]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+family & $N$ & parameters & data residual & $e$, model & $\eta$, route B & $\eta$, floor & $e$, ALS & time (s)\\
+\midrule
+\tabinput{results/table_scaling.tex}
+\bottomrule
+\end{tabular}}
+\caption{Hidden-Markov model at larger $N$ (medians over three channels;
+$\eta$ at bond $\chi+2$).}
+\label{tab:scaling}
+\end{table}
+
+%=====================================================================
+\section{Discussion and next steps}
+
+\paragraph{What the results say about the plan.} Learning from two-qubit
+marginals works once complete positivity is imposed, which the June plan
+anticipated by asking for a positive MPO. With the generic MPO and a
+positivity repair, the channel is recovered to $0.001$--$8\%$ of the noise,
+depending on how strongly positivity constrains the high-weight blocks. With a
+model that matches the structure of the noise and is CPTP by construction, the
+channel is recovered to round-off in 40 of 44 cases at $N=4$ and in every case
+up to $N=10$. Route A cannot use
+positivity, because the inverse of a noise channel is not completely positive;
+route B can, and should be used for Step~2.
+
+\paragraph{Limitations.}
+\begin{itemize}
+\item The data are exact. The weakly determined directions of the model
+(singular values $10^{-5}$) and the small CP-allowed set suggest that shot
+noise will matter most for weak noise.
+\item The CP repair needs the dense Choi matrix ($N\le5$) and is slow for
+$\chi=4$ (median 22 minutes per channel, up to 71). A scalable version needs
+the positivity constraint in MPO form, for example a locally purified
+parametrisation.
+\item The hidden-Markov model covers noise driven by a classical hidden chain
+(Markov, bursts, product). It does not represent Pauli--Lindblad noise, and
+its edge-emission extension is not identifiable. Pauli--Lindblad noise with
+rotations needs its own physical model, for example the generator model of
+Ref.~\cite{status}.
+\item One noise layer and $N\le10$.
+\end{itemize}
+
+\paragraph{Next steps.}
+\begin{enumerate}
+\item Step 3: add shot noise to the marginals and repeat route B with the
+hidden-Markov model and with the CP repair; measure $\eta$ against the number
+of shots per marginal.
+\item A scalable positivity constraint (locally purified MPO) to replace the
+dense repair.
+\item A generator model for Pauli--Lindblad noise with coherent errors, tested
+with the Step-0 method.
+\item Run the grids on the QRC cluster.
+\end{enumerate}
+
+\paragraph{Reproducing the results.} In \texttt{ssp\_learning/}:
+\begin{itemize}
+\item \texttt{python run\_identifiability.py}: Step 0, two minutes;
+\item \texttt{python run\_learning.py}: Steps 1--2, about 4 hours on 8 cores,
+resuming from the saved results if interrupted;
+\item \texttt{python make\_figures.py}: figures and tables;
+\item \texttt{python ssp.py}: self-tests, 15 checks against dense linear
+algebra.
+\end{itemize}
+
+\begin{thebibliography}{9}
+\small
+\bibitem{status} \emph{Learning support-sector-preserving noise with matrix
+product operators: introduction and status report},
+\texttt{ssp\_learning/ssp\_status.pdf}.
+\bibitem{review} \emph{Learning SSP noise from two-qubit marginals: the June
+plan, what was implemented, and feedback},
+\texttt{ssp\_learning/ssp\_plan\_review.pdf}.
+\bibitem{spl} E.~van~den~Berg, Z.~K.~Minev, A.~Kandala, K.~Temme,
+\emph{Probabilistic error cancellation with sparse Pauli--Lindblad models on
+noisy quantum processors}, Nat.\ Phys.\ \textbf{19}, 1116 (2023).
+\bibitem{explained} \emph{How the two-qubit marginals are obtained from a
+noise channel written as an MPO},\\ \texttt{ssp\_learning/marginals\_explained.pdf}.
+\end{thebibliography}
+
+
+\end{document}

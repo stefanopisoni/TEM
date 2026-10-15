@@ -46,10 +46,16 @@ from ssp import (SSP_MASK, dense, identity_cores, local_blocks, local_vector,
 
 # --- probe 1: rank of the pair-marginal Hankel matrices --------------------
 
-def hankel_ranks(cores, tol=1e-9):
-    """Numerical rank of H_k at every bond cut, against the true bond dims."""
+def hankel_ranks(cores, tol=1e-9, vacuum=False):
+    """Numerical rank of H_k at every bond cut, against the true bond dims.
+
+    vacuum=True adds the row and column in which the qubits on one side of
+    the cut are all in the identity sector (entries m_0, m_i, m_j), the
+    Hankel matrix of the identifiability proof; its rank is D_k.  Without
+    them the rank can be D_k - 1 at the end cuts.
+    """
     n = len(cores)
-    _, _, two = local_blocks(cores)
+    e00, one, two = local_blocks(cores)
     out = []
     for k in range(n - 1):                      # cut between site k and k+1
         left, right = range(k + 1), range(k + 1, n)
@@ -61,6 +67,10 @@ def hankel_ranks(cores, tol=1e-9):
                 # j's in the column, so regroup [a,c,b,d] -> [a,b,c,d].
                 blk = two[(i, j)].reshape(3, 3, 3, 3).transpose(0, 2, 1, 3)
                 H[9 * li:9 * li + 9, 9 * rj:9 * rj + 9] = blk.reshape(9, 9)
+        if vacuum:
+            row = np.concatenate([one[j].ravel() for j in right])
+            col = np.concatenate([one[i].ravel() for i in left])
+            H = np.block([[np.array([[e00]]), row[None]], [col[:, None], H]])
         s = np.linalg.svd(H, compute_uv=False)
         rank = int((s > tol * max(s[0], 1e-300)).sum())
         out.append({'cut': k, 'chi_true': cores[k].shape[3],
@@ -192,11 +202,9 @@ def noise_rel_error(c_est, c_true):
     trivially, and dividing by it makes any fit look good.  This ratio is 1
     when the estimate is no better than "no noise at all".
     """
-    n = len(c_true)
-    idn = identity_cores(n)
-    num = overlap(c_est, c_est) - 2 * overlap(c_est, c_true) + overlap(c_true, c_true)
-    den = overlap(c_true, c_true) - 2 * overlap(c_true, idn) + overlap(idn, idn)
-    return float(np.sqrt(max(num, 0.0)) / np.sqrt(den))
+    from ssp import distance
+    idn = identity_cores(len(c_true))
+    return distance(c_est, c_true) / distance(c_true, idn)
 
 
 def inversion_error(c_est, c_true):
@@ -227,3 +235,101 @@ def bond_spectrum(E, n, cut):
     T = T.transpose(order)
     s = np.linalg.svd(T.reshape(16 ** (cut + 1), -1), compute_uv=False)
     return s / s[0]
+
+
+# --- refinement of a fit -----------------------------------------------------
+
+def polish(cores, target, order=2, max_nfev=100):
+    """Gauss-Newton refinement of all cores at once, with the exact Jacobian.
+
+    ALS converges linearly and often stalls at a fit residual of 1e-6; a few
+    trust-region steps on the full parameter vector bring an exactly
+    attainable target down to round-off.  The gauge and blind directions make
+    the Jacobian rank deficient, which the trust region handles.
+    """
+    from scipy.optimize import least_squares
+
+    slots = _param_slots(cores)
+    shapes = [A.shape for A in cores]
+
+    def build(x):
+        out = [np.zeros(s) for s in shapes]
+        for v, (q, l, a, b, r) in zip(x, slots):
+            out[q][l, a, b, r] = v
+        return out
+
+    x0 = np.array([cores[q][l, a, b, r] for (q, l, a, b, r) in slots])
+    try:
+        res = least_squares(lambda x: local_vector(build(x), order) - target, x0,
+                            jac=lambda x: jacobian(build(x), order)[0],
+                            method='trf', xtol=1e-15, ftol=1e-15, gtol=1e-15,
+                            max_nfev=max_nfev)
+    except (np.linalg.LinAlgError, ValueError):
+        return cores        # a diverged ALS start; the caller restarts
+    return build(res.x)
+
+
+def fit_full_mpo(target, n, chi, rng, sweeps=100, order=2, restarts=5,
+                 accept=1e-10):
+    """Unconstrained fit of a bond-chi SSP MPO: ALS from a random start, then
+    `polish`; ALS occasionally stalls at a residual ~1e-4, so up to
+    `restarts` starts are tried until one reaches `accept`.  Returns
+    (cores, relative data residual) of the best start."""
+    best = None
+    norm = np.linalg.norm(target)
+    for _ in range(restarts):
+        cores, _ = als_fit(target, n, chi, rng, sweeps=sweeps, order=order)
+        cores = polish(cores, target, order)
+        res = float(np.linalg.norm(local_vector(cores, order) - target) / norm)
+        if not np.isfinite(res):
+            continue
+        if best is None or res < best[1]:
+            best = (cores, res)
+        if res < accept:
+            break
+    return best
+
+
+# --- Step 2: the inverse ------------------------------------------------------
+
+def invert_data(data, n):
+    """Two-qubit data of E^-1 computed from those of E (route A).
+
+    The marginal on {i, j} is block diagonal in the sectors {}, {i}, {j},
+    {i, j}, and (E_ij)^-1 = (E^-1)_ij, so every block of the data vector is
+    inverted on its own.
+    """
+    out = np.empty_like(data)
+    out[0] = 1.0 / data[0]
+    i = 1
+    for _ in range(n):
+        out[i:i + 9] = np.linalg.inv(data[i:i + 9].reshape(3, 3)).ravel()
+        i += 9
+    for _ in range(n * (n - 1) // 2):
+        out[i:i + 81] = np.linalg.inv(data[i:i + 81].reshape(9, 9)).ravel()
+        i += 81
+    assert i == len(data)
+    return out
+
+
+def residual_noise(F, E):
+    """eta = ||F E - I||_F / ||E - I||_F, contracted as MPOs.
+
+    The noise left after mitigating E with the estimated inverse F: 0 removes
+    everything, 1 is as bad as no mitigation.
+    """
+    from ssp import compose, distance
+    idn = identity_cores(len(E))
+    return distance(compose(F, E), idn) / distance(E, idn)
+
+
+def sector_errors(c_est, c_true):
+    """||(E_est - E_true) restricted to weight-w strings||_F / ||E_true - I||_F
+    for w = 0 .. N, densely.  SSP matrices only couple strings of equal
+    support, so these blocks hold the whole difference."""
+    from ssp import support
+    n = len(c_true)
+    D = dense(c_est) - dense(c_true)
+    w = np.array([len(support(a, n)) for a in range(4 ** n)])
+    den = np.linalg.norm(dense(c_true) - np.eye(4 ** n))
+    return np.array([np.linalg.norm(D[np.ix_(w == k, w == k)]) for k in range(n + 1)]) / den

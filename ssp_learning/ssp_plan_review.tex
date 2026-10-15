@@ -1,0 +1,478 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue!50!black]{hyperref}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+
+\definecolor{accent}{HTML}{1F4E79}
+\titleformat{\section}{\large\bfseries\color{accent}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.6em}{}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\color{accent} SSP learning: the June plan and the implementation}
+\fancyhead[R]{\small\color{accent} 15 October 2026}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\theoremstyle{plain}
+\newtheorem{proposition}{Proposition}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+
+\newcommand{\supp}{\operatorname{supp}}
+\newcommand{\Tr}{\operatorname{Tr}}
+\newcommand{\E}{\mathcal{E}}
+\newcommand{\Id}{I}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\color{accent} Learning SSP noise from two-qubit marginals}\\[6pt]
+{\large The June plan, what was implemented, and feedback}\\[4pt]
+{\small TEM project, code in \texttt{ssp\_learning/} \quad$\cdot$\quad 15 October 2026}
+\end{center}
+\vspace{2pt}\hrule\vspace{10pt}
+
+\section*{Summary}
+
+This note compares the learning plan written after the 18 June meeting
+(Steps~1--3 in Section~\ref{sec:plan}) with the work done in
+\texttt{ssp\_learning/}, answers whether Steps~1 and~2 are equivalent, and
+discusses complete positivity. Notation and definitions follow the status
+report \texttt{ssp\_status.pdf} \cite{status}.
+\begin{enumerate}
+\item Step~1 has been implemented: near-identity SSP test channels, exact
+two-qubit marginals, and an alternating-least-squares fit with the same bond
+dimension. One step was added before the fit: an exact test of whether the data
+determine the channel. Without a positivity constraint, two-qubit marginals
+leave $9(\chi-1)^2(N-2)$ parameters undetermined, and the fit reproduces the
+data with a wrong channel.
+\item For SSP channels the inverse of a marginal equals the marginal of the
+inverse. Step~2 is therefore Step~1 applied to $\E^{-1}$, and the two steps
+succeed or fail together. They differ in the bond dimension of the target, in
+the constraints available ($\E$ is completely positive, $\E^{-1}$ is not), and
+in how shot noise propagates.
+\item Step~3 (shot noise) has not been done.
+\item The test channels used so far are not completely positive (checked for
+this note). For completely positive test channels the number of undetermined
+parameters is the same. Positivity confines the channels compatible with the
+data to a small set: at $N=4$, every CP channel found with the same two-qubit data differs from the true channel by less than $1\%$ of the noise for error probabilities up to $0.05$ per Pauli and qubit, and by less than $4\%$ for strong or burst-like noise. For weak noise the fraction decreases roughly as the square of the error probability. These are lower bounds on the worst case. Imposing complete positivity in the fit is
+therefore the most promising way to learn from two-qubit marginals.
+\end{enumerate}
+
+%=====================================================================
+\section{The plan}
+\label{sec:plan}
+
+$E$ denotes the Pauli transfer matrix (PTM) of an $N$-qubit channel $\E$,
+written as a matrix product operator (MPO) of bond dimension $\chi$. For a set
+$S$ of qubits, $E_S$ is the marginal channel on $S$: prepare the other qubits
+maximally mixed, apply $\E$, trace them out. Its PTM is the submatrix of $E$ on
+Pauli strings supported in $S$ \cite[Prop.~2]{status}. The \emph{data}
+$m(E)$ are the blocks of $E$ for $|S|\le2$: $1+9N+81\binom N2$ numbers. The plan
+reads:
+
+\begin{description}[leftmargin=1.2em,itemsep=4pt]
+\item[Step 1 (learn $\E$).] Choose a completely positive SSP channel $E$ of
+bond dimension $\chi$, close to the identity. Compute $m(E)$. Starting from a
+random MPO of bond dimension $\chi$, fit $\hat E$ by DMRG or ALS so that
+$m(\hat E)\approx m(E)$. Compare $\hat E$ with $E$. Repeat for many channels.
+\item[Step 2 (learn $\E^{-1}$).] For the same $E$, invert each two-qubit
+marginal, fit an MPO $\hat F$ of bond dimension $\chi$ to the inverted
+marginals, and compare $\hat FE$ with the identity.
+\item[Step 3 (shot noise).] Repeat Steps 1 and 2 with marginals estimated from
+a finite number of measurements.
+\end{description}
+
+%=====================================================================
+\section{What was implemented}
+\label{sec:impl}
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Plan item & Implementation & Outcome\\
+\midrule
+Test channel & $E=\Id+\varepsilon R$, $R$ a random SSP MPO of bond dimension
+$\chi-1$; SSP, trace preserving, unital, close to the identity. Complete
+positivity was not imposed. & None of these channels is completely positive
+(Section~\ref{sec:cp-checks}).\\
+\addlinespace[3pt]
+Marginals & Contract every other qubit with the identity (the ``isotropic
+tensor'' of the notes), which gives the submatrix of $E$. & Exact. Marginals of
+a CPTP channel are CPTP.\\
+\addlinespace[3pt]
+Added step & Identifiability test: rank of the Jacobian of $E\mapsto m(E)$, after
+removing gauge directions. & $9(\chi-1)^2(N-2)$ parameters undetermined;
+proved in \cite[Sec.~5]{status}.\\
+\addlinespace[3pt]
+Fit (Step 1) & One-site ALS, exact least squares for one core at a time, same
+$\chi$ as the truth. & Fit residual $10^{-9}$ to $10^{-7}$; the fitted channel
+differs from the truth.\\
+\addlinespace[3pt]
+Comparison & $\|\hat E-E\|_F/\|E-\Id\|_F$ and
+$\eta=\|\hat E^{-1}E-\Id\|_F/\|E-\Id\|_F$. & $\eta=1.04$ to $1.22$ for
+$\chi=2,3,4$: no noise removed.\\
+\addlinespace[3pt]
+Step 2 & Proof that inverted marginals equal marginals of $E^{-1}$;
+bond dimension of $E^{-1}$. The fit of $\hat F$ to inverted marginals was not
+run. & Bond dimension $\chi+2$ reproduces $E^{-1}$ to $10^{-8}$ for
+$\varepsilon\le0.15$.\\
+\addlinespace[3pt]
+Step 3 & Not done. & \\
+\addlinespace[3pt]
+Beyond the plan & Three-qubit marginals; MPOs with diagonal bulk cores. &
+Three-qubit data determine the MPO; the diagonal structure leaves
+$\chi(\chi-1)/2$ parameters undetermined.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{The added identifiability test.} The plan judges learnability by
+running a fit and comparing the result with the truth. A fit can fail for two
+reasons: the data do not determine the channel, or the optimiser does not find
+the minimum. The two cases are separated by the rank of the Jacobian of the map
+from MPO cores to data. The number of parameters minus this rank counts the
+directions in which the channel changes while the data stay fixed. If this
+number is positive, no fitting method recovers $E$ from the data, and a small
+fit residual carries no information on the quality of $\hat E$. This number was
+computed first, and the fit was used to confirm it.
+
+\paragraph{The test channels.} The plan asks for positive test channels. The
+channels used so far are SSP and trace preserving and violate complete
+positivity. The identifiability count does not depend on this, since it
+concerns all SSP MPOs of a given bond dimension. Section~\ref{sec:cp} shows
+that positivity matters for what can be learned.
+
+%=====================================================================
+\section{Are Steps 1 and 2 the same problem?}
+\label{sec:equiv}
+
+\begin{proposition}\label{prop:comp}
+Let $F$ and $E$ be SSP and let $S$ be a set of qubits. Then
+$(FE)_S=F_SE_S$.
+\end{proposition}
+\begin{proof}
+For Pauli strings $a,b$ supported in $S$,
+$(FE)_{ab}=\sum_cF_{ac}E_{cb}$. Since $F$ is SSP, $F_{ac}=0$ unless
+$\supp(c)=\supp(a)$, so only strings $c$ supported in $S$ contribute. The sum
+is then the $(a,b)$ entry of $F_SE_S$.
+\end{proof}
+
+The inverse of an invertible SSP matrix is SSP (a block-diagonal matrix inverts
+block by block). Setting $F=E^{-1}$ gives $\Id=(E^{-1})_SE_S$, that is,
+\begin{equation}\label{eq:inv}
+(E_S)^{-1}=(E^{-1})_S .
+\end{equation}
+
+\paragraph{Consequences.}
+\begin{enumerate}
+\item \emph{Same data.} By \eqref{eq:inv}, the inverted marginals of Step~2
+are exactly the two-qubit marginals of $E^{-1}$. Step~2 is Step~1 with $E$
+replaced by $E^{-1}$.
+\item \emph{Same identifiability.} If $E'$ has the same two-qubit marginals as
+$E$, then by \eqref{eq:inv} $E'^{-1}$ has the same two-qubit marginals as
+$E^{-1}$, and conversely. The channels compatible with the Step-1 data are in
+one-to-one correspondence with those compatible with the Step-2 data, so the
+two steps succeed or fail together. For an ansatz of bond dimension $\chi'$
+the number of undetermined parameters is $9(\chi'-1)^2(N-2)$ in both steps.
+\item \emph{What the test $\hat FE\approx\Id$ measures.} Suppose $\hat F$
+reproduces the Step-2 data, $\hat F_S=(E_S)^{-1}$ for $|S|\le2$. By
+Proposition~\ref{prop:comp}, $(\hat FE)_S=\hat F_SE_S=\Id$ for every such $S$.
+Hence $\hat FE$ acts as the identity on all Pauli strings of weight at most
+two, and $\hat FE-\Id$ is supported on strings of weight three or more, which
+is the part of the channel the data do not contain. The test of Step~2
+measures exactly the undetermined part.
+\item \emph{When two-qubit data suffice.} The expectation value of a Pauli
+string $P$ after a noise layer depends on $E$ only through the block of
+$\supp(P)$. If the noise layer is the last operation before measurement, the
+inverted two-qubit marginals correct every observable of weight at most two
+exactly, with no model for $E$. In TEM the noise layers sit between gate
+layers, the subsequent gates map low-weight strings to high-weight strings,
+and the blocks of weight three and more enter the result. This is the reason
+the full channel is needed.
+\end{enumerate}
+
+\paragraph{Differences in practice.}
+\begin{enumerate}[label=(\alph*)]
+\item \emph{Bond dimension.} $E^{-1}$ has a larger bond dimension than $E$.
+For $E=\Id+\varepsilon R$ and $\varepsilon\le0.15$, bond dimension $\chi+2$
+reproduces $E^{-1}$ to relative accuracy $10^{-8}$ \cite[Result 7]{status}. A
+fit of $\hat F$ with the bond dimension of $E$ adds a truncation error, which
+is small for weak noise.
+\item \emph{Constraints.} $\E$ is CPTP. $\E^{-1}$ is SSP, trace preserving and
+unital, and it is not completely positive unless $\E$ is a unitary channel.
+(A unital CPTP map does not increase the purity $\Tr\rho^2$; if $\E$ and
+$\E^{-1}$ were both CPTP, $\E$ would preserve the purity of every state, and
+among completely positive maps only unitary channels do so.) The positivity
+constraint of Section~\ref{sec:cp} can therefore be imposed on $\hat E$ and has
+no convex counterpart for $\hat F$. Two routes lead to the inverse:
+\textbf{A} (the plan) inverts the marginals and fits $\hat F$;
+\textbf{B} fits $\hat E$ with positivity imposed and then computes
+$\hat E^{-1}$ as an MPO, for example by a variational fit of
+$\hat F\hat E=\Id$. Route B keeps the positivity constraint.
+\item \emph{Shot noise.} For an estimated marginal $E_S+\delta$,
+$(E_S+\delta)^{-1}=E_S^{-1}-E_S^{-1}\delta E_S^{-1}+O(\delta^2)$. For weak
+noise $E_S^{-1}\approx\Id$, so inversion leaves the statistical error almost
+unchanged at first order and adds a bias at second order.
+\end{enumerate}
+
+%=====================================================================
+\section{Positivity and physical constraints}
+\label{sec:cp}
+
+\subsection{Which matrix must be positive}
+
+The PTM of a channel is in general not a positive matrix. A rotation of one
+qubit by an angle $\theta$ about $Z$ has a PTM with eigenvalues $e^{\pm
+i\theta}$; a bit flip with probability $p>1/2$ has PTM
+$\mathrm{diag}(1,1,1-2p,1-2p)$, with negative entries. The physical
+requirement is complete positivity and trace preservation (CPTP). The channel
+is completely positive if and only if its Choi matrix
+\begin{equation}\label{eq:choi}
+C(E)=2^{-N}\sum_{a,b}E_{ab}\,\sigma_a\otimes\sigma_b^{T}
+\end{equation}
+is positive semidefinite, and for an SSP channel it is trace preserving if and
+only if $E_{00}=1$. The map $E\mapsto C(E)$ is linear and acts qubit by qubit,
+so the Choi matrix of an MPO is an MPO with the same bond dimension, with cores
+$\tfrac12\sum_{a,b}A_q[a,b]\,\sigma_a\otimes\sigma_b^T$. A ``positive MPO'' in
+the plan means an MPO whose Choi matrix is positive semidefinite.
+
+\subsection{Marginals inherit positivity}
+
+The marginal $\E_S(\rho)=\Tr_{\bar S}\,\E(\rho\otimes\Id/2^{N-|S|})$ is the
+composition of three CPTP maps: appending a maximally mixed state, applying
+$\E$, and a partial trace. Hence every marginal of a CPTP channel is CPTP
+\cite[Prop.~2]{status}, which answers the question in the June notes. The
+converse does not hold: CPTP two-qubit marginals do not imply that the global
+channel is CPTP, and an MPO that reproduces CPTP marginals need not be
+completely positive.
+
+\subsection{Constructing positive test channels}
+
+Deciding whether a given MPO is positive semidefinite is NP-hard in general
+\cite{kliesch}, so a random MPO cannot be made positive by a simple test and
+correction. Positive test channels are built from positive pieces. The checks
+below use a \emph{hidden-Markov mixture} of product channels,
+\begin{equation}\label{eq:markov}
+\E=\sum_{k_1,\dots,k_N}p(k_1,\dots,k_N)\,\E_1^{(k_1)}\otimes\cdots\otimes
+\E_N^{(k_N)},\qquad
+p(k)=\pi(k_1)\prod_{q=2}^NP_q(k_q\,|\,k_{q-1}),
+\end{equation}
+where $k_q\in\{1,\dots,\chi\}$ is a hidden classical state, $\pi$ is a
+probability vector, $P_q$ are transition matrices, and every $\E_q^{(k)}$ is a
+single-qubit CPTP SSP channel. A single-qubit SSP channel has PTM $1\oplus M$
+with $M$ a $3\times3$ matrix; the CPTP ones are the unital qubit channels. We
+take $M=R\,\mathrm{diag}(\lambda)$, where $R$ is a small rotation and
+$\lambda$ are the PTM eigenvalues of a Pauli channel with error probabilities
+drawn uniformly from $[0,\varepsilon]$. The channel \eqref{eq:markov} is a
+convex combination of products of CPTP maps, hence CPTP. It is an MPO with
+cores $A_q[l,r]=P_q(r\,|\,l)\,E_q^{(r)}$ and bond dimension $\chi$, and it
+models noise driven by a classical fluctuating environment with a finite
+correlation length. Other constructions are a brickwork of two-qubit CPTP SSP
+channels, or an MPO in locally purified form, which is positive for any choice
+of its tensors \cite{delascuevas,werner}.
+
+\subsection{Checks done for this note}
+\label{sec:cp-checks}
+
+\paragraph{(a) The earlier test channels are not completely positive.} Ratio of
+the smallest to the largest eigenvalue of $C(E)$ for $E=\Id+\varepsilon R$,
+extremes over five random draws:
+\begin{center}
+\small
+\begin{tabular}{@{}cc|cc@{}}
+\toprule
+$N$ & $\chi$ & $\varepsilon=0.02$ & $\varepsilon=0.15$\\
+\midrule
+3 & 2 & $-2\times10^{-5}$ to $-5\times10^{-6}$ & $-1\times10^{-2}$ to $-1\times10^{-3}$\\
+3 & 3 & $-7\times10^{-6}$ to $-4\times10^{-6}$ & $-6\times10^{-3}$ to $-2\times10^{-3}$\\
+4 & 2 & $-5\times10^{-7}$ to $-1\times10^{-7}$ & $-2\times10^{-3}$ to $-5\times10^{-4}$\\
+4 & 3 & $-9\times10^{-8}$ to $-5\times10^{-8}$ & $-5\times10^{-4}$ to $-1\times10^{-4}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+Every draw has a negative eigenvalue. The identity channel has a Choi matrix of
+rank one, so a generic perturbation of it leaves the positive cone.
+
+\paragraph{(b) Positivity does not change the count.} For hidden-Markov
+channels \eqref{eq:markov} with $\varepsilon=0.05$ (at $N=4,5$ the smallest
+Choi eigenvalue is positive, between $3\times10^{-9}$ and $2\times10^{-6}$),
+the number of
+parameters left undetermined by two-qubit data is
+\begin{center}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+& \multicolumn{2}{c}{$N=4$} & \multicolumn{2}{c}{$N=5$} & \multicolumn{2}{c}{$N=6$}\\
+& $\chi=2$ & $\chi=3$ & $\chi=2$ & $\chi=3$ & $\chi=2$ & $\chi=3$\\
+\midrule
+computed & 18 & 72 & 27 & 108 & 36 & 144\\
+$9(\chi-1)^2(N-2)$ & 18 & 72 & 27 & 108 & 36 & 144\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{(c) How far a CP channel can move without changing the data.}
+Step~2 of the proof in \cite[Sec.~5]{status} gives the undetermined directions
+explicitly. For a bulk core $q$ with vacuum vectors $\ell_q$, $r_q$, the change
+$B_q[\mu]\to B_q[\mu]+\Delta_\mu$ with $\ell_q\Delta_\mu=0$ and
+$\Delta_\mu r_q=0$ leaves every two-qubit datum unchanged exactly. The channel
+is linear in each core, so these changes produce $E(\theta)=E+D(\theta)$ with
+$D$ linear in $9(\chi-1)^2$ coordinates $\theta$. The Choi matrix is linear in
+$E$, so the CP channels with the same data form the convex set
+$K=\{\theta: C(E)+C(D(\theta))\succeq0\}$. We define the \emph{ambiguity}
+\[
+\rho=\max_{\theta\in K}\frac{\|D(\theta)\|_F}{\|E-\Id\|_F}.
+\]
+A fit that reproduces the data and is CPTP has $\|\hat E-E\|_F\le\rho\,\|E-\Id\|_F$
+within this set, and for weak noise its residual noise is
+$\eta\approx\|\hat E-E\|_F/\|E-\Id\|_F\le\rho$. We computed $\rho$
+along random directions $\theta$ (200 to 400 per row, over five to ten
+channels), and maximised it over directions with a Nelder--Mead search started
+from the best of 400 random directions (four channels, both bulk cores,
+$\chi=2$). Both are lower bounds on the exact $\rho$. Results at $N=4$:
+\begin{center}
+\small
+\begin{tabular}{@{}cc|cc|cc@{}}
+\toprule
+& & \multicolumn{2}{c|}{random directions} & \multicolumn{2}{c}{local maximisation}\\
+$\chi$ & $\varepsilon$ & median $\rho$ & largest $\rho$ & median $\rho$ & largest $\rho$\\
+\midrule
+2 & 0.01 & $1.3\times10^{-5}$ & $1.7\times10^{-4}$ & $2.6\times10^{-4}$ & $6.7\times10^{-4}$\\
+2 & 0.03 & $2.0\times10^{-4}$ & $1.7\times10^{-3}$ & & \\
+2 & 0.05 & $1\times10^{-3}$ & $3\times10^{-3}$ & $5.2\times10^{-3}$ & $7.9\times10^{-3}$\\
+2 & 0.1 & $1.3\times10^{-3}$ & $8.0\times10^{-3}$ & & \\
+2 & 0.2 & $1.8\times10^{-3}$ & $8.8\times10^{-3}$ & $1.9\times10^{-2}$ & $3.9\times10^{-2}$\\
+\midrule
+3 & 0.01 & $1.7\times10^{-5}$ & $2.3\times10^{-4}$ & & \\
+3 & 0.03 & $1.1\times10^{-4}$ & $4.6\times10^{-4}$ & & \\
+3 & 0.1 & $6.4\times10^{-4}$ & $4.2\times10^{-3}$ & & \\
+3 & 0.2 & $5.2\times10^{-3}$ & $1.2\times10^{-2}$ & & \\
+\bottomrule
+\end{tabular}
+\end{center}
+For error probabilities up to $\varepsilon=0.05$ per Pauli and qubit, the CP
+channels with the same two-qubit data lie within $0.8\%$ of the noise. At
+$\varepsilon=0.2$, where the total error probability per qubit reaches $0.6$,
+they lie within $4\%$. Between $\varepsilon=0.01$ and $0.05$ the worst case
+found grows by a factor 20, close to $\varepsilon^2$. Heuristically, for weak
+local noise the Choi eigenvalues that belong to errors of weight $w$ are of
+order $\varepsilon^w$, the undetermined directions change only the blocks of
+weight three and more, and positivity limits these changes to the size of the
+corresponding small eigenvalues.
+
+\paragraph{(d) Correlated bursts.} The suppression of high-weight errors is
+weaker when the hidden state switches a whole region to strong noise. For a
+two-state hidden chain (quiet sites with error probabilities up to $0.02$,
+burst sites up to $0.2$, bursts starting with probability $a$ and ending with
+probability $b$ per site), random directions give, at $N=4$:
+\begin{center}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+& median $\rho$ (random directions) & largest $\rho$ (random directions)\\
+\midrule
+$a=0.02$, $b=0.3$ & $3.9\times10^{-3}$ & $1.9\times10^{-2}$\\
+$a=0.05$, $b=0.1$ & $6.7\times10^{-3}$ & $3.4\times10^{-2}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Limitations.} $N=4$ (the Choi matrix is formed densely), one bulk
+core moved at a time, two families of channels, and lower bounds on $\rho$.
+$\rho$ is the maximum of a norm over a convex set; for each fixed direction the
+extent is a semidefinite program, and the search over directions can miss the
+largest one.
+
+\subsection{Consequences for the plan}
+
+Positivity can make Step~1 work for weak noise if the fit imposes it.
+Unconstrained ALS ignores positivity and lands at an
+arbitrary point of the undetermined set, which is what produced $\eta\approx1$
+in the status report. Three ways to impose it:
+\begin{enumerate}[label=(\roman*)]
+\item fit a model that is CPTP by construction, such as \eqref{eq:markov} or a
+locally purified MPO;
+\item after an unconstrained fit, solve a semidefinite program over $\theta$
+for the CP point closest to a reference (for example the identity);
+\item impose $C(E)\succeq0$ in each ALS step; the Choi matrix is linear in each
+core, so each step is a semidefinite program.
+\end{enumerate}
+Options (ii) and (iii) need the Choi matrix of dimension $4^N$ and work only
+for small $N$. Option (i) scales.
+
+%=====================================================================
+\section{Feedback on the plan}
+\label{sec:feedback}
+
+\paragraph{What the plan does well.} A synthetic ground truth with known bond
+dimension separates learning errors from model mismatch. The figure of merit
+of Step~2, the distance of $\hat FE$ from the identity, is the quantity TEM
+needs. The requirement of a positive test channel is essential
+(Section~\ref{sec:cp}), and the near-identity regime keeps the inversion well
+conditioned.
+
+\paragraph{Suggested changes.}
+\begin{enumerate}
+\item Test identifiability before fitting (Section~\ref{sec:impl}).
+\item Compare channels, normalised by the noise. MPO cores are defined only up
+to the gauge $A_q\to G_{q-1}^{-1}A_qG_q$, so compare the contracted channels.
+$\|E\|_F$ is dominated by the identity part, which every model reproduces, so
+use $\|\hat E-E\|_F/\|E-\Id\|_F$.
+\item Run several random initial MPOs per channel. Equal fit residuals with
+different channels are direct evidence that the data do not determine the
+channel.
+\item Build positive test channels by construction and impose positivity in
+the fit (Section~\ref{sec:cp}).
+\item In Step~2 use route B, or compare routes A and B.
+\item Run Step~3 on a setting in which the noiseless problem is identifiable
+(positivity-constrained fit, three-qubit data, or a generator model).
+Otherwise the error is dominated by the undetermined directions and the
+dependence on the number of shots is not visible.
+\item Plots: (i) for each $\chi$, fit residual against
+$\|\hat E-E\|_F/\|E-\Id\|_F$ over channels and initialisations;
+(ii) $\eta$ against $\varepsilon$ with and without positivity, together with
+$\rho$ from Section~\ref{sec:cp-checks}; (iii) $\eta$ against the number of
+shots per marginal, with a $1/\sqrt{\text{shots}}$ reference line.
+\end{enumerate}
+
+\section{Proposed next steps}
+
+\begin{enumerate}
+\item Replace the test channels by hidden-Markov mixtures \eqref{eq:markov}.
+\item Fit a model that is CPTP by construction to two-qubit data, after
+checking with the Jacobian method which of its parameters the data determine.
+Measure $\eta$ against $\varepsilon$ and compare with $\rho$.
+\item Extend the computation of $\rho$ to all bulk cores moving together and
+to larger $N$, with the Choi matrix handled as an MPO.
+\item Step~2 by routes A and B; Step~3 with shot noise on the
+positivity-constrained fit.
+\end{enumerate}
+
+%=====================================================================
+\begin{thebibliography}{9}
+\small
+\bibitem{status} \emph{Learning support-sector-preserving noise with matrix
+product operators: introduction and status report},
+\texttt{ssp\_learning/ssp\_status.pdf}, 15 October 2026.
+\bibitem{kliesch} M.~Kliesch, D.~Gross, J.~Eisert, \emph{Matrix-product
+operators and states: NP-hardness and undecidability}, Phys.\ Rev.\ Lett.\
+\textbf{113}, 160503 (2014).
+\bibitem{delascuevas} G.~De~las~Cuevas, N.~Schuch, D.~P\'erez-Garc\'ia,
+J.~I.~Cirac, \emph{Purifications of multipartite states: limitations and
+constructive methods}, New J.\ Phys.\ \textbf{15}, 123021 (2013).
+\bibitem{werner} A.~H.~Werner \emph{et al.}, \emph{Positive tensor network
+approach for simulating open quantum many-body systems}, Phys.\ Rev.\ Lett.\
+\textbf{116}, 237201 (2016).
+\end{thebibliography}
+
+\end{document}

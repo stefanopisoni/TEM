@@ -1,4 +1,9 @@
-"""Step 1: is a bond-chi SSP MPO determined by its two-body marginals?
+"""First-round probes (September 2026), kept for reference: the results in
+ssp_status.pdf.  They use the test channels E = I + eps R, which are SSP and
+trace preserving but not completely positive, and unconstrained fits only.
+The current pipeline is run_identifiability.py / run_learning.py.
+
+Is a bond-chi SSP MPO determined by its two-body marginals?
 
 Run this before writing any learning code.  It answers the question with
 linear algebra on the *exact* generating model, so a negative answer cannot be
