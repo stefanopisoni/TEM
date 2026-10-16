@@ -40,8 +40,9 @@ class DataModel:
         initial guess put it first."""
         return (self.random_theta(rng) for _ in range(starts))
 
-    def residual(self, theta, target):
-        return local_vector(self.cores(theta)) - target
+    def residual(self, theta, target, weights=None):
+        r = local_vector(self.cores(theta)) - target
+        return r if weights is None else weights * r
 
     def jacobian(self, theta, h=1e-6):
         """Central finite differences of theta -> data."""
@@ -54,19 +55,27 @@ class DataModel:
                          local_vector(self.cores(tm))) / (2 * h))
         return np.array(cols).T
 
-    def fit(self, target, rng, starts=6, max_nfev=4000, stop_at=1e-12):
+    def fit(self, target, rng, starts=6, max_nfev=4000, stop_at=1e-12, weights=None,
+            x0s=None, tol=1e-15):
         """Multi-start trust-region least squares; returns the best fit.
-        Stops early once a start reaches relative residual `stop_at`."""
+        Stops early once a start reaches relative residual `stop_at`.
+        `weights` multiply the residuals (1 / standard deviation for noisy
+        data); the returned residual is then ||weights * r|| / ||weights * target||.
+        `x0s`, if given, replaces the starting points.  `tol` is the
+        optimiser's xtol, ftol and gtol; for noisy data a loose value
+        suffices."""
         best = None
-        norm = np.linalg.norm(target)
-        for x0 in self.start_points(target, rng, starts):
+        norm = np.linalg.norm(target if weights is None else weights * target)
+        if x0s is None:
+            x0s = self.start_points(target, rng, starts)
+        for x0 in x0s:
             if best is not None and best[1] < stop_at:
                 break
             try:
                 res = least_squares(self.residual, x0,
-                                    args=(target,), method='trf', jac='2-point',
-                                    x_scale='jac', xtol=1e-15, ftol=1e-15,
-                                    gtol=1e-15, max_nfev=max_nfev)
+                                    args=(target, weights), method='trf', jac='2-point',
+                                    x_scale='jac', xtol=tol, ftol=tol,
+                                    gtol=tol, max_nfev=max_nfev)
             except (np.linalg.LinAlgError, ValueError):
                 continue
             r = np.linalg.norm(res.fun) / norm

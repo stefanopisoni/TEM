@@ -20,7 +20,9 @@ dimension 4.
 
 import numpy as np
 
-from channels import lindblad_cores, lindblad_inverse_cores
+from scipy.spatial.transform import Rotation
+
+from channels import lindblad_cores, lindblad_inverse_cores, rotation
 from ssp import local_vector
 from markov_ansatz import DataModel
 
@@ -166,31 +168,78 @@ class LindbladAnsatz(DataModel):
         loc = np.concatenate([rot, np.array(B)], axis=1)
         return np.concatenate([loc.ravel(), np.sqrt(np.clip(pair, 0, None)).ravel()])
 
-    def fit(self, target, rng, starts=4, max_nfev=2000, stop_at=1e-12):
-        """Fit in x from the data-driven start (then random starts if needed),
-        convert to the CPTP parametrisation, and polish there.  The returned
-        channel is CPTP whatever the data."""
+    # --- coordinates in which the CPTP constraints are bounds ---------------
+    # z = (rotation, eigenbasis of c as a rotation vector, eigenvalues mu of c,
+    # pair rates), with mu >= 0 and rates >= 0.  On the boundary of the CPTP
+    # set the derivatives along these coordinates do not vanish (unlike those
+    # of B B^T and theta^2), so a bounded trust-region fit converges there
+    # quickly.  Fits to noisy data of weak noise end on this boundary.
+    def unpack_z(self, z):
+        n = self.n
+        loc = z[:9 * n].reshape(n, 9)
+        c = np.array([rotation(v) @ np.diag(mu) @ rotation(v).T
+                      for v, mu in zip(loc[:, 3:6], loc[:, 6:])])
+        return loc[:, :3], c, z[9 * n:].reshape(n - 1, 3, 3)
+
+    def z_from_x(self, x):
+        """The nearest CPTP point: eigenvalues of c and rates clipped at 0."""
+        rot, c, pair = self.unpack_x(x)
+        loc = []
+        for r, cq in zip(rot, c):
+            mu, V = np.linalg.eigh(0.5 * (cq + cq.T))
+            if np.linalg.det(V) < 0:
+                V[:, 0] *= -1
+            loc.append(np.concatenate([r, Rotation.from_matrix(V).as_rotvec(),
+                                       np.clip(mu, 0, None)]))
+        return np.concatenate([np.ravel(loc), np.clip(pair, 0, None).ravel()])
+
+    def x_from_z(self, z):
+        rot, c, pair = self.unpack_z(z)
+        return self.x_from_params({'rot': rot, 'c': c, 'pair': pair})
+
+    def z_lower_bounds(self):
+        n = self.n
+        return np.concatenate([np.tile([-np.inf] * 6 + [0.0] * 3, n), np.zeros(9 * (n - 1))])
+
+    def is_cptp_x(self, x):
+        _, c, pair = self.unpack_x(x)
+        return pair.min() >= 0 and min(np.linalg.eigvalsh(cq).min() for cq in c) >= 0
+
+    def fit(self, target, rng, starts=4, max_nfev=2000, stop_at=1e-12, weights=None,
+            x0s=None, tol=1e-15):
+        """Fit in x from the data-driven start (then random starts if needed).
+        If the optimum is not CPTP, project it onto the CPTP set and refit in z
+        with the constraints as bounds.  The returned channel is CPTP whatever
+        the data.  `weights` multiply the residuals (1 / standard deviation for
+        noisy data).  `x0s`, if given, are starting points in theta and
+        replace the default ones.  `tol` is the optimiser's xtol, ftol and
+        gtol; for noisy data a loose value suffices."""
         from scipy.optimize import least_squares
-        norm = np.linalg.norm(target)
+        w = np.ones_like(target) if weights is None else weights
+        norm = np.linalg.norm(w * target)
         best = None
-        starts_x = [self.x_from_theta(th) for th in self.start_points(target, rng, starts)]
+        if x0s is None:
+            x0s = self.start_points(target, rng, starts)
+        starts_x = [self.x_from_theta(th) for th in x0s]
         for x0 in starts_x:
-            res = least_squares(lambda x: local_vector(self.cores_x(x)) - target, x0,
-                                method='trf', jac='2-point', x_scale='jac', xtol=1e-15,
-                                ftol=1e-15, gtol=1e-15, max_nfev=max_nfev)
+            res = least_squares(lambda x: w * (local_vector(self.cores_x(x)) - target), x0,
+                                method='trf', jac='2-point', x_scale='jac', xtol=tol,
+                                ftol=tol, gtol=tol, max_nfev=max_nfev)
             r = np.linalg.norm(res.fun) / norm
             if best is None or r < best[1]:
                 best = (res.x, r)
             if r < stop_at:
                 break
-        theta = self.theta_from_x(best[0])
-        r = np.linalg.norm(self.residual(theta, target)) / norm
-        if r > stop_at:       # the unconstrained optimum left the CPTP set
-            res = least_squares(self.residual, theta, args=(target,), method='trf',
-                                jac='2-point', x_scale='jac', xtol=1e-15, ftol=1e-15,
-                                gtol=1e-15, max_nfev=max_nfev)
-            theta = res.x
-            r = np.linalg.norm(res.fun) / norm
+        x = best[0]
+        if not self.is_cptp_x(x):
+            res = least_squares(
+                lambda z: w * (local_vector(lindblad_cores(*self.unpack_z(z))) - target),
+                self.z_from_x(x), bounds=(self.z_lower_bounds(), np.inf), method='trf',
+                jac='2-point', x_scale=1.0, xtol=tol, ftol=tol, gtol=tol,
+                max_nfev=max_nfev)     # x_scale='jac' crawls when many bounds are active
+            x = self.x_from_z(res.x)
+        theta = self.theta_from_x(x)
+        r = np.linalg.norm(self.residual(theta, target, weights)) / norm
         return self.cores(theta), r, theta
 
     def x_from_theta(self, theta):
