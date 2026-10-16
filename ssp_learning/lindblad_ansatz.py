@@ -20,7 +20,7 @@ dimension 4.
 
 import numpy as np
 
-from channels import lindblad_cores
+from channels import lindblad_cores, lindblad_inverse_cores
 from ssp import local_vector
 from markov_ansatz import DataModel
 
@@ -45,6 +45,10 @@ class LindbladAnsatz(DataModel):
 
     def cores(self, theta):
         return lindblad_cores(*self.unpack(theta))
+
+    def inverse_cores(self, theta):
+        """The exact inverse of the model channel, bond dimension 4."""
+        return lindblad_inverse_cores(*self.unpack(theta))
 
     def theta_from_params(self, par):
         """Parameters of a channel from `channels.pauli_lindblad_channel` or

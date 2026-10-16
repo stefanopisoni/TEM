@@ -92,10 +92,18 @@ def jobs():
     return out
 
 
-def inverse_eta(est, true, chi_f):
-    """eta of the Newton-Schulz inverse of `est`, truncated to bond chi_f."""
-    X = ssp.inverse(est, max_bond=chi_f)
-    return float('nan') if X is None else residual_noise(X, true)
+def inverse_eta(est, true, chis_f, exact=None):
+    """eta of the inverse of `est`, truncated to each bond chi_F in chis_f.
+
+    The inverse is Newton-Schulz (dense for N <= 6 if that diverges), or
+    `exact`, a closed-form inverse, where neither is available.  NaN if no
+    inverse is available."""
+    X = ssp.inverse(est)
+    if X is None:
+        X = exact
+    if X is None:
+        return {str(cf): float('nan') for cf in chis_f}
+    return {str(cf): residual_noise(ssp.compress(X, max_bond=cf), true) for cf in chis_f}
 
 
 def run(job):
@@ -113,6 +121,9 @@ def run(job):
 
     # --- Step 2 floor: the exact inverse at bond chi_F --------------------
     Einv = ssp.inverse(E)
+    rec['closed_form_inverse'] = Einv is None and job['family'] in ('spl', 'lindblad')
+    if rec['closed_form_inverse']:      # Newton-Schulz fails for strong noise at N >= 8
+        Einv = channels.lindblad_inverse_cores(par['rot'], par['c'], par['pair'])
     if Einv is None:
         rec['eta_floor'] = {str(cf): float('nan') for cf in chis_f}
         rec['route_a_data_check'] = float('nan')
@@ -128,7 +139,7 @@ def run(job):
     for i in range(n_als):
         f, res = fit_full_mpo(data, n, chi, rng)
         r = {'residual': res, 'error': noise_rel_error(f, E),
-             'eta_B': {str(cf): inverse_eta(f, E, cf) for cf in chis_f}}
+             'eta_B': inverse_eta(f, E, chis_f)}
         if dense_ok:
             r['cp'] = cp_violation(f)[0]
             r['sectors'] = sector_errors(f, E).tolist()
@@ -140,7 +151,7 @@ def run(job):
                 'error': noise_rel_error(g, E), 'cp': cp_violation(g)[0],
                 'neg_part': hist[-1], 'sweeps': len(hist) - 1,
                 'sectors': sector_errors(g, E).tolist(),
-                'eta_B': {str(cf): inverse_eta(g, E, cf) for cf in chis_f}}
+                'eta_B': inverse_eta(g, E, chis_f)}
         rec['fits'].append(r)
 
     # --- Step 1: the CPTP-by-construction model ---------------------------
@@ -148,10 +159,11 @@ def run(job):
         an = (LindbladAnsatz(n) if job['family'] in ('spl', 'lindblad')
               else MarkovAnsatz(n, chi))
         t = time.time()
-        m, res, _ = an.fit(data, rng, starts=4)
+        m, res, theta = an.fit(data, rng, starts=4)
         rec['model'] = {'residual': res, 'error': noise_rel_error(m, E),
-                        'seconds': time.time() - t, 'n_params': an.n_params,
-                        'eta_B': {str(cf): inverse_eta(m, E, cf) for cf in chis_f}}
+                        'seconds': time.time() - t, 'n_params': an.n_params}
+        exact = an.inverse_cores(theta) if hasattr(an, 'inverse_cores') else None
+        rec['model']['eta_B'] = inverse_eta(m, E, chis_f, exact)
 
     # --- Step 2 route A: fit the inverse to inverted data -----------------
     if job['group'] not in ('scaling', 'generator'):

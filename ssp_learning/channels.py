@@ -193,6 +193,22 @@ def lindblad_cores(rot, c, pair):
     return cores
 
 
+def lindblad_inverse_cores(rot, c, pair):
+    """Exact inverse of `lindblad_cores(rot, c, pair)`:
+
+        E^-1 = exp(-sum of pair Pauli dissipators)  o  (x)_q [exp(-D_{c_q}) R(rot_q)^T].
+
+    The pair part is `pauli_lindblad_cores` with negated rates, so the inverse
+    has bond dimension 4 as well.  Not CP: an inverse of noise never is."""
+    n = len(rot)
+    cores = pauli_lindblad_cores(np.zeros((n, 3)), -np.asarray(pair))
+    for q in range(n):
+        L = unital_dissipator(-np.asarray(c[q]))
+        L[1:, 1:] = L[1:, 1:] @ rotation(rot[q]).T
+        cores[q] = np.einsum('lacr,cb->labr', cores[q], L)
+    return cores
+
+
 def pauli_lindblad_channel(n, rng, eps=0.05):
     """Nearest-neighbour sparse Pauli-Lindblad noise, then local rotations.
 

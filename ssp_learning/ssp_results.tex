@@ -17,7 +17,7 @@
 \titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.6em}{}
 \pagestyle{fancy}\fancyhf{}
 \fancyhead[L]{\small\color{accent} SSP learning: results of Steps 1 and 2}
-\fancyhead[R]{\small\color{accent} 15 October 2026}
+\fancyhead[R]{\small\color{accent} 16 October 2026}
 \fancyfoot[C]{\small\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
 \setlist{itemsep=2pt,topsep=4pt}
@@ -35,7 +35,7 @@
 {\LARGE\bfseries\color{accent} Learning physical SSP noise from\\[3pt]
 two-qubit marginals}\\[6pt]
 {\large Steps 1 and 2 of the revised plan: methods and results}\\[4pt]
-{\small TEM project, code in \texttt{ssp\_learning/} \quad$\cdot$\quad 15 October 2026}
+{\small TEM project, code in \texttt{ssp\_learning/} \quad$\cdot$\quad 16 October 2026}
 \end{center}
 \vspace{2pt}\hrule\vspace{10pt}
 
@@ -46,7 +46,7 @@ This report presents Steps 1 and 2 of the revised learning plan
 preserving (CPTP) by construction. The data are the exact two-qubit marginals;
 shot noise (Step~3) is not included.
 \begin{enumerate}
-\item For all four families of physical noise, the two-qubit data determine the
+\item For the four families of physical noise of the main grid, the two-qubit data determine the
 bond dimension and leave exactly $9(\chi-1)^2(N-2)$ MPO parameters
 undetermined, the same count as for the unphysical test channels of the
 status report \cite{status}.
@@ -66,6 +66,13 @@ plan) fails like the unconstrained fit (median residual noise $\eta\approx0.7$).
 Inverting the Step-1 estimate (route B) inherits its accuracy: median
 $\eta=0.7\%$ after CP repair, and the truncation floor of the exact inverse
 with the hidden-Markov model.
+\item An \emph{SSP Lindblad model}, CPTP by construction, covers
+Pauli--Lindblad noise with coherent errors and its extension to general
+single-qubit unital dissipators (Section~\ref{sec:lindblad}). The two-qubit
+data determine all of its parameters. It recovers all 96 test channels of a
+grid with $N=4$--$10$ to round-off ($e\le5\times10^{-13}$) in at most 8 seconds
+per fit. Its inverse has a closed form of bond dimension 4, and route B leaves
+$\eta\le10^{-11}$.
 \end{enumerate}
 %=====================================================================
 \section{What was tested}
@@ -154,6 +161,16 @@ and for each of the nine two-qubit Paulis on every nearest-neighbour pair
 Pauli fidelities factorise into nearest-neighbour terms, which gives an MPO of
 bond dimension 4. This is the sparse Pauli--Lindblad model used to learn noise
 for error mitigation \cite{spl}, with coherent errors added.
+\item[General Lindblad ($\chi=4$).] The same nearest-neighbour Pauli
+dissipators, with each single-qubit Pauli channel replaced by a general unital
+dissipator $\exp(\mathcal D_{c})$,
+\[
+\mathcal D_c(\rho)=\sum_{a,b\in\{X,Y,Z\}}c_{ab}\big(\sigma_a\rho\sigma_b-\tfrac12\{\sigma_b\sigma_a,\rho\}\big),
+\]
+with Kossakowski matrix $c=BB^T\succeq0$, $B$ lower triangular with Gaussian
+entries of variance $\varepsilon/3$. Off-diagonal entries of $c$ give
+dephasing about tilted axes, which a Pauli channel followed by a rotation
+does not represent. Used only in Section~\ref{sec:lindblad}.
 \end{description}
 
 The main grid has $N=4$, $\varepsilon\in\{0.01,0.02,0.05,0.1\}$ and four
@@ -194,6 +211,44 @@ $(\chi-1)+(N-1)\chi(\chi-1)+6N\chi$ parameters. It is fitted by trust-region
 least squares with a finite-difference Jacobian from four random
 near-identity starts. It is used for the product, Markov and burst families.
 
+\paragraph{SSP Lindblad model.} The channel
+\[
+\hat E=\bigotimes_{q=1}^N\Big[R(h_q)\,e^{\mathcal D_{c_q}}\Big]\circ
+\exp\Big(\sum_{q=1}^{N-1}\ \sum_{P\in\{X,Y,Z\}^{2}}\lambda_{q,P}\,
+\mathcal D_P^{(q,q+1)}\Big),\qquad
+\mathcal D_P(\rho)=P\rho P-\rho,
+\]
+with a rotation $R(h_q)$ (3 parameters), a unital dissipator with
+$c_q=B_qB_q^T$ ($B_q$ lower triangular, 6 parameters) on every qubit, and a
+rate $\lambda_{q,P}=\theta_{q,P}^2$ for each of the nine correlated Pauli
+dissipators on every nearest-neighbour pair: $9N+9(N-1)$ real parameters,
+all unconstrained. Every factor is a unitary channel or the exponential of a
+Lindbladian with positive semidefinite Kossakowski matrix, so $\hat E$ is CPTP
+for every parameter value. Every factor maps a Pauli string to strings on the
+same qubits, so $\hat E$ is SSP. The pair part is diagonal in the Pauli basis,
+with fidelities that factorise into nearest-neighbour terms, and gives an MPO
+of bond dimension 4; the local factors act on the physical legs and do not
+change the bond. The model contains both Pauli--Lindblad test families
+($c_q$ diagonal for the first). Its inverse is
+\[
+\hat E^{-1}=\exp\Big(-\sum\lambda_{q,P}\,\mathcal D_P^{(q,q+1)}\Big)\circ
+\bigotimes_q\Big[e^{-\mathcal D_{c_q}}R(h_q)^T\Big],
+\]
+again an MPO of bond dimension 4, available in closed form.
+
+The squares $c=BB^T$ and $\lambda=\theta^2$ make the derivatives of the
+data vanish where $c_q$ has a small eigenvalue or a rate is small, which is
+where weak noise lies. The fit therefore runs first in the channel's own
+coordinates $x=(h_q,\ c_q,\ \lambda_{q,P})$, with $c_q$ symmetric and the
+rates unconstrained (trust-region least squares, finite-difference
+Jacobian). The starting point is read off the data: the polar decomposition
+of each one-qubit block gives $R(h_q)$ and $c_q$, and the logarithms of the
+nearest-neighbour two-qubit Pauli fidelities give the rates by the linear
+system of sparse Pauli--Lindblad learning \cite{spl}. The optimum is then
+projected to $c_q\succeq0$ and $\lambda\ge0$, converted to $(B_q,\theta)$,
+and refined in these coordinates if the projection moved it. The returned
+channel is CPTP whatever the data.
+
 \paragraph{Inverses (Step 2).} The exact inverse of an MPO is computed by the
 Newton--Schulz iteration $X\leftarrow X(2\Id-EX)$ from $X=\Id$, compressing
 after every product; the residual $\Id-EX$ is squared at every step. Three
@@ -207,6 +262,12 @@ $\chi_F$ to the inverted data (two fits per channel);
 \item \emph{route B}: invert a Step-1 estimate $\hat E$ (from ALS, ALS + CP, or
 the model).
 \end{itemize}
+For four Pauli--Lindblad channels with $\varepsilon=0.1$ at $N=8$ and 10,
+Newton--Schulz (intermediate bond dimension capped at 20) does not converge
+and $N$ is too large for a dense inverse. For these the closed-form inverse
+of the SSP Lindblad model (above) is used, both for the floor and for route B
+from that model; the four jobs were rerun on a laptop after this fallback was
+added.
 
 %=====================================================================
 \section{Results}
@@ -280,6 +341,27 @@ probabilities between them are hard to see. These directions will be the most
 sensitive to shot noise. The edge-emission variant of the model, needed to
 represent Pauli--Lindblad noise, is not identifiable: 162 of its 351
 parameters at $N=4$ (205 of 459 at $N=5$) are undetermined. It is not used.
+
+\paragraph{The SSP Lindblad model is identifiable.} Same test, in the
+coordinates $x$ of Section~\ref{sec:learners}, at one random channel of each
+family per row:
+\begin{center}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+family & $N$ & $\varepsilon$ & parameters & data & smallest singular value\\
+\midrule
+\tabinput{results/table_lindblad_model.tex}
+\bottomrule
+\end{tabular}
+\end{center}
+The smallest singular values are between $0.08$ and $0.28$, against
+$10^{-5}$--$6\times10^{-3}$ for the hidden-Markov model, and decrease slowly
+with $N$ and $\varepsilon$. In the coordinates $(B_q,\theta)$ the smallest
+singular values are much smaller, because the derivatives of $c=BB^T$ and
+$\lambda=\theta^2$ vanish as an eigenvalue of $c_q$ or a rate goes to zero.
+This is a property of the parametrisation, and the reason the fit starts in
+$x$.
 
 \subsection{Step 1: learning the channel}
 
@@ -452,6 +534,62 @@ $\eta$ at bond $\chi+2$).}
 \label{tab:scaling}
 \end{table}
 
+\subsection{Pauli--Lindblad noise with the SSP Lindblad model}
+\label{sec:lindblad}
+
+The SSP Lindblad model was fitted to both Pauli--Lindblad families on a grid
+of $N\in\{4,6,8,10\}$, $\varepsilon\in\{0.01,0.02,0.05,0.1\}$ and three
+random channels per setting: 96 channels, with $\|E-\Id\|_F$ between $6\%$
+and $91\%$ of $\|\Id\|_F$. At $N=4$ one unconstrained ALS fit per channel
+serves as a reference. The grid ran on the QRC cluster (16 cores, 10 minutes).
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/generator.pdf}
+\caption{SSP Lindblad model against the number of qubits, for diagonal
+(left) and general (right) single-qubit dissipators. Solid: channel error $e$;
+dashed: residual noise $\eta$ of route B at bond 6; median over three
+channels per point. Grey: unconstrained ALS fits at $N=4$. Dotted: $e=1$,
+the identity channel as estimate.}
+\label{fig:generator}
+\end{figure}
+
+\begin{table}[!htb]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+family & $N$ & parameters & largest data residual & median $e$ & largest $e$
+& median $\eta$, route B & median $\eta$, floor & median time (s)\\
+\midrule
+\tabinput{results/table_generator.tex}
+\bottomrule
+\end{tabular}}
+\caption{SSP Lindblad model on the generator grid (12 channels per row, all
+noise strengths pooled; $\eta$ at bond 6).}
+\label{tab:generator}
+\end{table}
+
+\paragraph{Step 1.} Every fit reproduces the data to round-off (relative
+residual below $10^{-14}$) and recovers the channel: $e\le5\times10^{-13}$
+over all 96 channels, at every $N$ and noise strength
+(Fig.~\ref{fig:generator}, Table~\ref{tab:generator}). A fit takes between
+$0.3$ and $8$ seconds on one core; the median grows from $0.5$ seconds at
+$N=4$ to 6 seconds at $N=10$. The unconstrained ALS fits at $N=4$ reproduce the same data
+to $10^{-7}$ and have $e$ between $0.09$ and $24$ (median $1.2$): the
+undetermined directions of the bond-4 MPO are as harmful for this family as
+for the hidden-Markov families.
+
+\paragraph{Step 2.} Route B from the model leaves $\eta$ between
+$3\times10^{-14}$ and $8\times10^{-12}$, equal to the floor of the exact
+inverse within its accuracy. The exact inverse has bond dimension 4, so
+truncation costs nothing. The values near $10^{-12}$ are the tolerance of the
+Newton--Schulz iteration; with the closed-form inverse, used for the four
+channels where Newton--Schulz fails, $\eta$ is between $3\times10^{-15}$
+(floor) and $9\times10^{-14}$ (route B). Route B from
+the unconstrained fits leaves $\eta$ between $0.3$ and $400$.
+
 %=====================================================================
 \section{Discussion and next steps}
 
@@ -461,45 +599,57 @@ anticipated by asking for a positive MPO. With the generic MPO and a
 positivity repair, the channel is recovered to $0.001$--$8\%$ of the noise,
 depending on how strongly positivity constrains the high-weight blocks. With a
 model that matches the structure of the noise and is CPTP by construction, the
-channel is recovered to round-off in 40 of 44 cases at $N=4$ and in every case
-up to $N=10$. Route A cannot use
+channel is recovered to round-off: by the hidden-Markov model in 40 of 44 cases
+at $N=4$ and in every case at $N=6$--$10$, and by the SSP Lindblad model in all
+96 cases at $N=4$--$10$. Route A cannot use
 positivity, because the inverse of a noise channel is not completely positive;
 route B can, and should be used for Step~2.
 
 \paragraph{Limitations.}
 \begin{itemize}
-\item The data are exact. The weakly determined directions of the model
-(singular values $10^{-5}$) and the small CP-allowed set suggest that shot
+\item The data are exact. The weakly determined directions of the
+hidden-Markov model (singular values $10^{-5}$) and the small CP-allowed set suggest that shot
 noise will matter most for weak noise.
 \item The CP repair needs the dense Choi matrix ($N\le5$) and is slow for
 $\chi=4$ (median 22 minutes per channel, up to 71). A scalable version needs
 the positivity constraint in MPO form, for example a locally purified
 parametrisation.
-\item The hidden-Markov model covers noise driven by a classical hidden chain
-(Markov, bursts, product). It does not represent Pauli--Lindblad noise, and
-its edge-emission extension is not identifiable. Pauli--Lindblad noise with
-rotations needs its own physical model, for example the generator model of
-Ref.~\cite{status}.
+\item Each model covers one kind of noise. The hidden-Markov model covers
+noise driven by a classical hidden chain (Markov, bursts, product) and does
+not represent Pauli--Lindblad noise; its edge-emission extension is not
+identifiable. The SSP Lindblad model covers nearest-neighbour Pauli
+dissipators with single-qubit coherent errors and unital dissipators. It does
+not contain correlated dissipators with off-diagonal two-qubit Kossakowski
+entries, longer-range correlations, or classical mixtures of Lindblad
+channels. Noise from a device may need a combination of the two, or a choice
+between them made from the data.
+\item The test channels belong to the model being fitted. A model fitted to
+noise outside its family will leave a data residual, and the channel error is
+then unknown; this is untested.
 \item One noise layer and $N\le10$.
 \end{itemize}
 
 \paragraph{Next steps.}
 \begin{enumerate}
-\item Step 3: add shot noise to the marginals and repeat route B with the
-hidden-Markov model and with the CP repair; measure $\eta$ against the number
-of shots per marginal.
+\item Step 3: add shot noise to the marginals and repeat route B with both
+models and with the CP repair; measure $\eta$ against the number of shots per
+marginal. The well-conditioned SSP Lindblad model should be the least
+sensitive, the hidden-Markov model at weak noise the most.
+\item Fit each model to noise outside its family (for example the Lindblad
+model to burst noise) to see how a model mismatch shows up in the data
+residual and in $\eta$.
 \item A scalable positivity constraint (locally purified MPO) to replace the
 dense repair.
-\item A generator model for Pauli--Lindblad noise with coherent errors, tested
-with the Step-0 method.
-\item Run the grids on the QRC cluster.
 \end{enumerate}
 
 \paragraph{Reproducing the results.} In \texttt{ssp\_learning/}:
 \begin{itemize}
-\item \texttt{python run\_identifiability.py}: Step 0, two minutes;
-\item \texttt{python run\_learning.py}: Steps 1--2, about 4 hours on 8 cores,
-resuming from the saved results if interrupted;
+\item \texttt{python run\_identifiability.py}: Step 0, a few minutes;
+\item \texttt{python run\_learning.py [groups]}: Steps 1--2, about 4 hours on 8
+cores for the groups \texttt{main}, \texttt{n5}, \texttt{scaling}, resuming
+from the saved results if interrupted. The group \texttt{generator}
+(Section~\ref{sec:lindblad}) ran on the QRC cluster with
+\texttt{submit\_ssp\_learning.slurm}, whose header gives the command;
 \item \texttt{python make\_figures.py}: figures and tables;
 \item \texttt{python ssp.py}: self-tests, 15 checks against dense linear
 algebra.

@@ -33,7 +33,8 @@ def load():
 def fam_label(r):
     if r['family'] == 'markov':
         return f"Markov $\\chi={r['kw']['chi']}$"
-    return {'product': 'product', 'burst': 'burst', 'spl': 'Pauli–Lindblad'}[r['family']]
+    return {'product': 'product', 'burst': 'burst', 'spl': 'Pauli–Lindblad',
+            'lindblad': 'general Lindblad'}[r['family']]
 
 
 def setting(r):
@@ -239,6 +240,42 @@ def fig_scaling(recs):
     plt.close(fig)
 
 
+# --- figure 6: the SSP Lindblad model ----------------------------------------
+def fig_generator(recs):
+    gen = [r for r in recs if r['group'] == 'generator']
+    fig, axes = plt.subplots(1, 2, figsize=(6.6, 2.6), sharey=True)
+    marks = {0.01: 'o', 0.02: 's', 0.05: '^', 0.1: 'D'}
+    for ax, fam in zip(axes, ('spl', 'lindblad')):
+        rs = [r for r in gen if r['family'] == fam]
+        for e in sorted(marks):
+            sub = [r for r in rs if r['kw']['eps'] == e]
+            ns = sorted({r['n'] for r in sub})
+            em = [np.median(clip(np.array([r['model']['error'] for r in sub if r['n'] == n])))
+                  for n in ns]
+            eb = [np.median(clip(etas([r for r in sub if r['n'] == n], 'B_model', 2)))
+                  for n in ns]
+            ax.plot(ns, em, marker=marks[e], color=C_MODEL, lw=1, ms=4,
+                    label=fr'$e$, $\varepsilon={e}$')
+            ax.plot(ns, eb, marker=marks[e], color=C_CP, lw=1, ms=4, ls='--',
+                    label=fr'$\eta$ (route B), $\varepsilon={e}$')
+        als = [f['error'] for r in rs if r['n'] == 4 for f in r['fits']]
+        if als:
+            ax.scatter(np.full(len(als), 4.0), clip(np.array(als)), s=10, color=C_ALS,
+                       zorder=3, label='ALS, $N=4$')
+        ax.axhline(1, color='k', lw=0.6, ls=':')
+        ax.set_yscale('log')
+        ax.set_xticks([4, 6, 8, 10])
+        ax.set_xlabel('number of qubits $N$')
+        ax.set_title(fam_label(rs[0]) + ' noise')
+    axes[0].set_ylabel(r'$e$ (solid), $\eta$ (dashed)')
+    axes[0].set_ylim(1e-16, 1e2)
+    h, l = axes[0].get_legend_handles_labels()
+    fig.legend(h, l, loc='lower center', ncol=5, frameon=False, fontsize=6.5)
+    fig.tight_layout(rect=(0, 0.17, 1, 1))
+    fig.savefig(os.path.join(FIG, 'generator.pdf'))
+    plt.close(fig)
+
+
 # --- LaTeX tables -------------------------------------------------------------
 def sci(x, digits=1):
     if x is None or not np.isfinite(x):
@@ -302,6 +339,26 @@ def tables(recs, s0):
                         f"{np.median([r['model']['seconds'] for r in rs]):.0f}\\\\")
     out.append('% table: scaling\n' + '\n'.join(rows))
 
+    # SSP Lindblad model
+    gen = [r for r in recs if r['group'] == 'generator']
+    rows = []
+    for fam in ('spl', 'lindblad'):
+        for n in sorted({r['n'] for r in gen}):
+            rs = [r for r in gen if r['family'] == fam and r['n'] == n]
+            if not rs:
+                continue
+            rows.append(f"{fam_label(rs[0])} & {n} & {rs[0]['model']['n_params']} & "
+                        f"{sci(np.max([r['model']['residual'] for r in rs]))} & "
+                        f"{sci(np.median([r['model']['error'] for r in rs]))} & "
+                        f"{sci(np.max([r['model']['error'] for r in rs]))} & "
+                        f"{sci(np.median(etas(rs, 'B_model', 2)))} & "
+                        f"{sci(np.median(etas(rs, 'floor', 2)))} & "
+                        f"{np.median([r['model']['seconds'] for r in rs]):.1f}\\\\")
+    out.append('% table: generator\n' + '\n'.join(rows))
+    rows = [f"{fam_label({'family': d['family']})} & {d['n']} & {d['eps']} & {d['n_params']} & "
+            f"{d['n_data']} & {sci(d['sv_min'])}\\\\" for d in s0.get('lindblad_model', [])]
+    out.append('% table: lindblad model\n' + '\n'.join(rows))
+
     # step 0
     rows = [f"{d['family']} & {d['n']} & {d['n_eff']} & {d['deficiency']} & {d['formula']}\\\\"
             for d in s0['deficiency']]
@@ -339,6 +396,8 @@ def main():
     fig_step2(recs)
     if any(r['group'] == 'scaling' for r in recs):
         fig_scaling(recs)
+    if any(r['group'] == 'generator' for r in recs):
+        fig_generator(recs)
     tables(recs, s0)
 
 
