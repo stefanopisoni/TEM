@@ -25,6 +25,9 @@ Families.
   * `pauli_lindblad_channel`: nearest-neighbour sparse Pauli-Lindblad noise
     (rates for every weight-1 Pauli and every nearest-neighbour weight-2
     Pauli) followed by a coherent rotation on every qubit.  Bond dimension 4.
+  * `lindblad_channel`: the same with general single-qubit unital
+    dissipators (Kossakowski matrix c >= 0, not only diagonal).  Both are
+    instances of `lindblad_cores`, the SSP Lindblad model.
 """
 
 import numpy as np
@@ -134,27 +137,25 @@ def burst_channel(n, rng, **kw):
     return markov_from_params(par), par
 
 
-def pauli_lindblad_channel(n, rng, eps=0.05):
-    """Nearest-neighbour sparse Pauli-Lindblad noise, then local rotations.
+def pauli_lindblad_cores(single, pair):
+    """MPO of nearest-neighbour sparse Pauli-Lindblad noise (diagonal PTM).
 
-    Rates: lambda ~ U(0, eps) for each weight-1 Pauli, U(0, eps / 9) for each
-    of the nine weight-2 Paulis on every nearest-neighbour pair.  The Pauli
-    fidelity of a string a is exp(-2 sum_k lambda_k [P_k anticommutes with
-    a]), which factorises into nearest-neighbour terms; the MPO carries a_q on
-    the bond.  Rotation angles ~ N(0, eps).
+    single (n, 3): rate of each weight-1 Pauli; pair (n-1, 3, 3): rate of each
+    weight-2 Pauli on the pair (q, q+1).  The Pauli fidelity of a string a is
+    exp(-2 sum_k lambda_k [P_k anticommutes with a]); it factorises into
+    nearest-neighbour terms, and the MPO carries a_q on the bond (dim 4).
     """
-    single = rng.uniform(0, eps, size=(n, 3))
-    pair = rng.uniform(0, eps / 9, size=(n - 1, 3, 3))
+    n = len(single)
     g = np.ones((n, 4))
     for q in range(n):
         for k in range(3):
-            g[q] *= np.where(PAULI_SIGN[k + 1] < 0, np.exp(-2 * single[q, k]), 1.0)
+            g[q] = g[q] * np.where(PAULI_SIGN[k + 1] < 0, np.exp(-2 * single[q, k]), 1.0)
     h = np.ones((n - 1, 4, 4))
     for q in range(n - 1):
         for k1 in range(3):
             for k2 in range(3):
                 anti = np.outer(PAULI_SIGN[k1 + 1], PAULI_SIGN[k2 + 1]) < 0
-                h[q] *= np.where(anti, np.exp(-2 * pair[q, k1, k2]), 1.0)
+                h[q] = h[q] * np.where(anti, np.exp(-2 * pair[q, k1, k2]), 1.0)
     cores = []
     for q in range(n):
         A = np.zeros((1 if q == 0 else 4, 4, 4, 1 if q == n - 1 else 4))
@@ -165,12 +166,60 @@ def pauli_lindblad_channel(n, rng, eps=0.05):
             else:
                 A[:, a, a, a] = left * g[q, a]
         cores.append(A)
-    rots = rng.normal(scale=eps, size=(n, 3))
+    return cores
+
+
+def unital_dissipator(c):
+    """PTM of exp(D_c) for the single-qubit unital dissipator
+    D_c(rho) = sum_ab c_ab (s_a rho s_b - {s_b s_a, rho}/2), c real symmetric.
+    Its generator is 0 (+) (2c - 2 tr(c) Id); the channel is CP iff c >= 0."""
+    w, V = np.linalg.eigh(2 * c - 2 * np.trace(c) * np.eye(3))
+    M = np.eye(4)
+    M[1:, 1:] = (V * np.exp(w)) @ V.T
+    return M
+
+
+def lindblad_cores(rot, c, pair):
+    """E = (x)_q [R(rot_q) exp(D_{c_q})]  o  exp(sum of pair Pauli dissipators).
+
+    Every factor is CPTP (c_q >= 0, pair rates >= 0) and SSP, so E is too.
+    Bond dimension 4 from the pair part."""
+    n = len(rot)
+    cores = pauli_lindblad_cores(np.zeros((n, 3)), pair)
     for q in range(n):
-        R = np.eye(4)
-        R[1:, 1:] = rotation(rots[q])
-        cores[q] = np.einsum('ac,lcbr->labr', R, cores[q])
-    return compress(cores), {'single': single, 'pair': pair, 'rot': rots}
+        L = unital_dissipator(c[q])
+        L[1:, 1:] = rotation(rot[q]) @ L[1:, 1:]
+        cores[q] = np.einsum('ac,lcbr->labr', L, cores[q])
+    return cores
+
+
+def pauli_lindblad_channel(n, rng, eps=0.05):
+    """Nearest-neighbour sparse Pauli-Lindblad noise, then local rotations.
+
+    Rates: lambda ~ U(0, eps) for each weight-1 Pauli, U(0, eps / 9) for each
+    of the nine weight-2 Paulis on every nearest-neighbour pair.  Rotation
+    angles ~ N(0, eps).  In the notation of `lindblad_cores` this is
+    c_q = diag(single rates), so the parameters are returned in that form too.
+    """
+    single = rng.uniform(0, eps, size=(n, 3))
+    pair = rng.uniform(0, eps / 9, size=(n - 1, 3, 3))
+    rots = rng.normal(scale=eps, size=(n, 3))
+    c = np.array([np.diag(s) for s in single])
+    return (compress(lindblad_cores(rots, c, pair)),
+            {'single': single, 'pair': pair, 'rot': rots, 'c': c})
+
+
+def lindblad_channel(n, rng, eps=0.05):
+    """The general model of `lindblad_cores` with random parameters: local
+    unital dissipators with c = B B^T (B lower triangular, so c has
+    off-diagonal entries: dephasing about tilted axes), nearest-neighbour
+    Pauli rates ~ U(0, eps / 9), rotation angles ~ N(0, eps)."""
+    B = np.tril(rng.normal(scale=np.sqrt(eps / 3), size=(n, 3, 3)))
+    c = np.einsum('qij,qkj->qik', B, B)
+    pair = rng.uniform(0, eps / 9, size=(n - 1, 3, 3))
+    rots = rng.normal(scale=eps, size=(n, 3))
+    return (compress(lindblad_cores(rots, c, pair)),
+            {'B': B, 'c': c, 'pair': pair, 'rot': rots})
 
 
 def product_channel(n, rng, eps=0.05):
@@ -187,6 +236,8 @@ def make(family, n, rng, **kw):
         c, p = burst_channel(n, rng, **kw)
     elif family == 'spl':
         c, p = pauli_lindblad_channel(n, rng, **kw)
+    elif family == 'lindblad':
+        c, p = lindblad_channel(n, rng, **kw)
     else:
         raise ValueError(family)
     c = compress(c)

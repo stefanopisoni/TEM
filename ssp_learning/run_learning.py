@@ -18,14 +18,20 @@ chi_F in {chi, chi + 2}.
 Groups:
   main     N = 4, every family and noise strength, 4 channels each;
   n5       N = 5, Markov chi = 2, ALS and ALS+CP;
-  scaling  N = 4 ... 10, model and ALS only (no dense Choi needed).
+  scaling  N = 4 ... 10, model and ALS only (no dense Choi needed);
+  generator  SSP Lindblad model (lindblad_ansatz) on Pauli-Lindblad and
+           general-Lindblad noise, N = 4 ... 10, all noise strengths.
 
-Writes results/step12.json.  Roughly 40 minutes on 8 cores.
+Writes results/step12.json (or $SSP_RESULTS), resuming from it; $SSP_WORKERS
+processes (default 8).  `python run_learning.py <group> ...` runs only the
+named groups.  The full set takes several hours: run it on the cluster
+(submit_ssp_learning.slurm).
 """
 
 import os
-os.environ.setdefault('VECLIB_MAXIMUM_THREADS', '1')
-os.environ.setdefault('OMP_NUM_THREADS', '1')
+for _v in ('VECLIB_MAXIMUM_THREADS', 'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
+           'MKL_NUM_THREADS'):
+    os.environ.setdefault(_v, '1')       # parallelism is over processes
 
 import json            # noqa: E402
 import sys             # noqa: E402
@@ -39,6 +45,7 @@ import channels        # noqa: E402
 import ssp             # noqa: E402
 from identify import (fit_full_mpo, invert_data, noise_rel_error,   # noqa: E402
                       residual_noise, sector_errors)
+from lindblad_ansatz import LindbladAnsatz  # noqa: E402
 from markov_ansatz import MarkovAnsatz     # noqa: E402
 from positivity import cp_repair, cp_violation   # noqa: E402
 
@@ -75,6 +82,13 @@ def jobs():
         add('scaling', 'burst', {}, n, 3, do_cp=False, fit_model=True)
         if n <= 8:      # chi = 3 model fits take ~7 min per start at N = 8
             add('scaling', 'markov', {'chi': 3, 'eps': 0.05}, n, 3, do_cp=False, fit_model=True)
+    # appended last, so the seeds of the jobs above are unchanged
+    # SSP Lindblad model on Pauli-Lindblad and general-Lindblad noise
+    for fam in ('spl', 'lindblad'):
+        for n in (4, 6, 8, 10):
+            for e in EPS:
+                add('generator', fam, {'eps': e}, n, 3, do_cp=False, fit_model=True,
+                    als_fits=1 if n == 4 else 0)
     return out
 
 
@@ -110,7 +124,8 @@ def run(job):
 
     # --- Step 1: unconstrained fits, then CP repair -----------------------
     rec['fits'] = []
-    for i in range(INITS if job['group'] != 'scaling' else 1):
+    n_als = job.get('als_fits', INITS if job['group'] != 'scaling' else 1)
+    for i in range(n_als):
         f, res = fit_full_mpo(data, n, chi, rng)
         r = {'residual': res, 'error': noise_rel_error(f, E),
              'eta_B': {str(cf): inverse_eta(f, E, cf) for cf in chis_f}}
@@ -130,7 +145,8 @@ def run(job):
 
     # --- Step 1: the CPTP-by-construction model ---------------------------
     if job['fit_model']:
-        an = MarkovAnsatz(n, chi)
+        an = (LindbladAnsatz(n) if job['family'] in ('spl', 'lindblad')
+              else MarkovAnsatz(n, chi))
         t = time.time()
         m, res, _ = an.fit(data, rng, starts=4)
         rec['model'] = {'residual': res, 'error': noise_rel_error(m, E),
@@ -138,7 +154,7 @@ def run(job):
                         'eta_B': {str(cf): inverse_eta(m, E, cf) for cf in chis_f}}
 
     # --- Step 2 route A: fit the inverse to inverted data -----------------
-    if job['group'] != 'scaling':
+    if job['group'] not in ('scaling', 'generator'):
         dinv = invert_data(data, n)
         rec['route_a'] = {}
         for cf in chis_f:
@@ -170,10 +186,10 @@ def main():
     if len(sys.argv) > 1:
         todo = [j for j in todo if j['group'] in sys.argv[1:]]
     # longest first, so the pool drains evenly
-    cost = {'spl': 5, 'markov': 2, 'burst': 1, 'product': 0}
+    cost = {'spl': 5, 'lindblad': 5, 'markov': 2, 'burst': 1, 'product': 0}
     todo.sort(key=lambda j: -(cost[j['family']] + j['kw'].get('chi', 0) + 2 * j['n']))
     # resume: keep finished jobs from an earlier, interrupted run
-    path = os.path.join(HERE, 'results', 'step12.json')
+    path = os.environ.get('SSP_RESULTS', os.path.join(HERE, 'results', 'step12.json'))
     results = []
     if os.path.exists(path):
         with open(path) as f:
@@ -181,21 +197,22 @@ def main():
     done = {key(r) for r in results}
     todo = [j for j in todo if key(j) not in done]
     print(f'{len(todo)} jobs to run, {len(results)} already done')
-    with Pool(8) as pool:
+    with Pool(int(os.environ.get('SSP_WORKERS', 8))) as pool:
         for k, rec in enumerate(pool.imap_unordered(safe_run, todo)):
             results.append(rec)
             msg = f"[{len(results)}] {rec['group']} {rec['family']} {rec['kw']} N={rec['n']}"
             if 'error' in rec:
                 print(msg + ' FAILED ' + rec['error'], flush=True)
                 continue
-            msg += f" ALS e={rec['fits'][0]['error']:.2e}"
-            if 'cp_fit' in rec['fits'][0]:
+            if rec['fits']:
+                msg += f" ALS e={rec['fits'][0]['error']:.2e}"
+            if rec['fits'] and 'cp_fit' in rec['fits'][0]:
                 msg += f" CP e={rec['fits'][0]['cp_fit']['error']:.2e}"
             if isinstance(rec.get('model'), dict):
                 msg += f" model e={rec['model']['error']:.2e}"
             print(msg + f" ({rec['seconds']:.0f}s)", flush=True)
-            os.makedirs(os.path.join(HERE, 'results'), exist_ok=True)
-            with open(os.path.join(HERE, 'results', 'step12.json'), 'w') as f:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as f:
                 json.dump(results, f, indent=1, default=float)
 
 

@@ -10,7 +10,9 @@ Run before any fitting.  For every test family in `channels`:
   (d) the same question for the hidden-Markov model, which is CPTP by
       construction (smallest singular value of the column-normalised data
       Jacobian; finite differences, floor ~1e-9);
-  (e) the same for its edge-emission variant at chi = 4.
+  (e) the same for its edge-emission variant at chi = 4;
+  (f) the same for the SSP Lindblad model (lindblad_ansatz.py), at
+      Pauli-Lindblad and general-Lindblad test channels.
 
 Writes results/step0.json.  About two minutes.
 """
@@ -24,6 +26,7 @@ import numpy as np
 import channels
 import ssp
 from identify import hankel_ranks, jacobian_rank
+from lindblad_ansatz import LindbladAnsatz
 from markov_ansatz import MarkovAnsatz
 from positivity import cp_violation
 
@@ -111,6 +114,23 @@ def main():
                                   'n_data': J.shape[0], 'n_zero': nz})
         print(f'   N={n}: params {an.n_params} data {J.shape[0]} '
               f'singular values below 1e-8: {nz}')
+
+    print('(f) SSP Lindblad model: smallest normalised singular value of the Jacobian,')
+    print('    in channel coordinates (rotation, Kossakowski c, pair rates)')
+    out['lindblad_model'] = []
+    for fam in ('spl', 'lindblad'):
+        for n in (4, 6, 8):
+            for eps in (0.02, 0.05, 0.2):
+                _, par, _ = channels.make(fam, n, rng, eps=eps)
+                an = LindbladAnsatz(n)
+                J = an.jacobian_x(an.x_from_params(par))
+                s = np.linalg.svd(J / np.linalg.norm(J, axis=0), compute_uv=False)
+                out['lindblad_model'].append({'family': fam, 'n': n, 'eps': eps,
+                                              'n_params': an.n_params,
+                                              'n_data': J.shape[0],
+                                              'sv_min': float(s[-1])})
+                print(f'   {fam:<9} N={n} eps={eps}: params {an.n_params:3d} '
+                      f'data {J.shape[0]:4d}  smallest sv {s[-1]:.1e}')
 
     os.makedirs(os.path.join(HERE, 'results'), exist_ok=True)
     with open(os.path.join(HERE, 'results', 'step0.json'), 'w') as f:

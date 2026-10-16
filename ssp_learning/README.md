@@ -26,10 +26,11 @@ parameters. In an MPO the SSP condition is a fixed zero pattern in every core
 | Module | Content |
 |---|---|
 | `ssp.py` | Conventions, SSP MPOs, marginals and two-qubit data, MPO algebra (composition, compression, Newton-Schulz inverse, distances), `quimb` bridge, `selftest()`. |
-| `channels.py` | Physical test channels, CPTP by construction: hidden-Markov mixtures of local unital noise, correlated bursts, nearest-neighbour Pauli-Lindblad noise with local rotations. |
+| `channels.py` | Physical test channels, CPTP by construction: hidden-Markov mixtures of local unital noise, correlated bursts, nearest-neighbour Pauli-Lindblad noise with local rotations, and the general SSP Lindblad family. |
 | `identify.py` | Hankel ranks, exact Jacobian and identifiability count, ALS and Gauss-Newton fits, blockwise inversion of the data (route A), error measures. |
 | `positivity.py` | Choi matrix, the blind directions of two-qubit data, `cp_repair` (moves a fit along those directions until it is completely positive; dense, N <= 5). |
-| `markov_ansatz.py` | Hidden-Markov MPO model, CPTP for every parameter value; multi-start least-squares fit. |
+| `markov_ansatz.py` | Hidden-Markov MPO model, CPTP for every parameter value; multi-start least-squares fit (`DataModel` base class). |
+| `lindblad_ansatz.py` | SSP Lindblad model: local rotations and unital dissipators (Kossakowski c >= 0) after correlated nearest-neighbour Pauli dissipators. CPTP for every parameter value; contains Pauli-Lindblad noise with coherent errors. Fitted in channel coordinates, then mapped to the CPTP parametrisation. |
 
 ## Running
 
@@ -39,9 +40,13 @@ The conda env `qibo_stable` has everything needed (numpy, scipy, matplotlib).
 python ssp.py                     # self-test, a few seconds
 python run_identifiability.py     # Step 0 -> results/step0.json, ~2 min
 python run_learning.py            # Steps 1-2 -> results/step12.json, ~4 h on 8 cores (resumes)
-python run_learning.py main       # only one group: main | n5 | scaling
+python run_learning.py main       # only some groups: main | n5 | scaling | generator
 python make_figures.py            # figures/*.pdf and results/tables.tex
 ```
+
+Long runs go to the QRC cluster: `ssp_learning/submit_ssp_learning.slurm`
+(usage in its header; `SSP_GROUPS` selects the groups, results resume from
+`$SSP_RUN_DIR/step12.json`).
 
 `probes_v1.py` is the first-round probe script, kept because `ssp_status.pdf`
 reports its output. It uses test channels `E = I + eps R`, which are not

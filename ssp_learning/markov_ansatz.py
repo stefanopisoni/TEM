@@ -30,7 +30,52 @@ def _softmax_fixed(z, fixed):
     return e / e.sum()
 
 
-class MarkovAnsatz:
+class DataModel:
+    """Generic least-squares learning for a model given by `cores(theta)`
+    and `random_theta(rng)`: residual, finite-difference Jacobian and a
+    multi-start fit."""
+
+    def start_points(self, target, rng, starts):
+        """Starting points of the multi-start fit; models with a data-driven
+        initial guess put it first."""
+        return (self.random_theta(rng) for _ in range(starts))
+
+    def residual(self, theta, target):
+        return local_vector(self.cores(theta)) - target
+
+    def jacobian(self, theta, h=1e-6):
+        """Central finite differences of theta -> data."""
+        cols = []
+        for j in range(len(theta)):
+            tp, tm = theta.copy(), theta.copy()
+            tp[j] += h
+            tm[j] -= h
+            cols.append((local_vector(self.cores(tp)) -
+                         local_vector(self.cores(tm))) / (2 * h))
+        return np.array(cols).T
+
+    def fit(self, target, rng, starts=6, max_nfev=4000, stop_at=1e-12):
+        """Multi-start trust-region least squares; returns the best fit.
+        Stops early once a start reaches relative residual `stop_at`."""
+        best = None
+        norm = np.linalg.norm(target)
+        for x0 in self.start_points(target, rng, starts):
+            if best is not None and best[1] < stop_at:
+                break
+            try:
+                res = least_squares(self.residual, x0,
+                                    args=(target,), method='trf', jac='2-point',
+                                    x_scale='jac', xtol=1e-15, ftol=1e-15,
+                                    gtol=1e-15, max_nfev=max_nfev)
+            except (np.linalg.LinAlgError, ValueError):
+                continue
+            r = np.linalg.norm(res.fun) / norm
+            if best is None or r < best[1]:
+                best = (res.x, r)
+        return self.cores(best[0]), best[1], best[0]
+
+
+class MarkovAnsatz(DataModel):
     def __init__(self, n, chi, emission='vertex'):
         self.n, self.chi, self.emission = n, chi, emission
         self.n_local = [chi if (q == 0 or emission == 'vertex') else chi * chi
@@ -100,41 +145,6 @@ class MarkovAnsatz:
                 out.append(rng.normal(scale=eps, size=3))
                 out.append(np.log(eps) + rng.normal(scale=0.5, size=3))
         return np.concatenate(out)
-
-    # --- learning ---------------------------------------------------------
-    def residual(self, theta, target):
-        return local_vector(self.cores(theta)) - target
-
-    def jacobian(self, theta, h=1e-6):
-        """Central finite differences of theta -> data."""
-        cols = []
-        for j in range(len(theta)):
-            tp, tm = theta.copy(), theta.copy()
-            tp[j] += h
-            tm[j] -= h
-            cols.append((local_vector(self.cores(tp)) -
-                         local_vector(self.cores(tm))) / (2 * h))
-        return np.array(cols).T
-
-    def fit(self, target, rng, starts=6, max_nfev=4000, stop_at=1e-12):
-        """Multi-start trust-region least squares; returns the best fit.
-        Stops early once a start reaches relative residual `stop_at`."""
-        best = None
-        norm = np.linalg.norm(target)
-        for s in range(starts):
-            if best is not None and best[1] < stop_at:
-                break
-            try:
-                res = least_squares(self.residual, self.random_theta(rng),
-                                    args=(target,), method='trf', jac='2-point',
-                                    x_scale='jac', xtol=1e-15, ftol=1e-15,
-                                    gtol=1e-15, max_nfev=max_nfev)
-            except (np.linalg.LinAlgError, ValueError):
-                continue
-            r = np.linalg.norm(res.fun) / norm
-            if best is None or r < best[1]:
-                best = (res.x, r)
-        return self.cores(best[0]), best[1], best[0]
 
 
 def identifiability(ansatz, theta, tol=1e-7):
