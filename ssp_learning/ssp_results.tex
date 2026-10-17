@@ -16,7 +16,7 @@
 \titleformat{\section}{\large\bfseries\color{accent}}{\thesection}{0.6em}{}
 \titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.6em}{}
 \pagestyle{fancy}\fancyhf{}
-\fancyhead[L]{\small\color{accent} SSP learning: results of Steps 1 and 2}
+\fancyhead[L]{\small\color{accent} SSP learning: results of Steps 1--3}
 \fancyhead[R]{\small\color{accent} 16 October 2026}
 \fancyfoot[C]{\small\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
@@ -34,17 +34,17 @@
 \begin{center}
 {\LARGE\bfseries\color{accent} Learning physical SSP noise from\\[3pt]
 two-qubit marginals}\\[6pt]
-{\large Steps 1 and 2 of the revised plan: methods and results}\\[4pt]
+{\large Steps 1--3 of the revised plan: methods and results}\\[4pt]
 {\small TEM project, code in \texttt{ssp\_learning/} \quad$\cdot$\quad 16 October 2026}
 \end{center}
 \vspace{2pt}\hrule\vspace{10pt}
 
 \section*{Summary}
 
-This report presents Steps 1 and 2 of the revised learning plan
+This report presents Steps 1--3 of the revised learning plan
 \cite{review}, run on noise channels that are completely positive and trace
-preserving (CPTP) by construction. The data are the exact two-qubit marginals;
-shot noise (Step~3) is not included.
+preserving (CPTP) by construction. In Steps 1 and 2 the data are the exact
+two-qubit marginals; Step~3 estimates them from a finite number of shots.
 \begin{enumerate}
 \item For the four families of physical noise of the main grid, the two-qubit data determine the
 bond dimension and leave exactly $9(\chi-1)^2(N-2)$ MPO parameters
@@ -73,6 +73,16 @@ data determine all of its parameters. It recovers all 96 test channels of a
 grid with $N=4$--$10$ to round-off ($e\le5\times10^{-13}$) in at most 8 seconds
 per fit. Its inverse has a closed form of bond dimension 4, and route B leaves
 $\eta\le10^{-11}$.
+\item Step 3 (Section~\ref{sec:shots}): with $K$ shots per preparation and
+measurement setting of every pair, both CPTP models learn the channel with an
+error that falls as $1/\sqrt K$ and is 4--13 times smaller than the error of
+the data themselves. Mitigation with the learned inverse removes 90\% of the
+noise ($\eta=0.1$) with $2\times10^2$--$6\times10^3$ shots per setting for
+Pauli--Lindblad noise and $2\times10^3$--$3\times10^4$ for Markov and burst
+noise, and 99\% with $9\times10^4$--$7\times10^5$ for Pauli--Lindblad noise.
+Imposing complete positivity reduces the error by up to a factor 1.8 at
+small $K$. At $N=4$ the hidden-Markov model is 2.3 times more accurate
+(median) than ALS with the positivity repair.
 \end{enumerate}
 %=====================================================================
 \section{What was tested}
@@ -81,8 +91,7 @@ $\eta\le10^{-11}$.
 $E$ is the Pauli transfer matrix (PTM) of an $N$-qubit SSP channel, written
 as an MPO of bond dimension $\chi$; $m(E)$ are its two-qubit data, the blocks
 of $E$ on Pauli strings of weight at most two ($1+9N+81\binom N2$ numbers). The
-data are exact; shot noise (Step~3) is not included. The revised plan
-\cite{review} has three parts.
+revised plan \cite{review} has four parts.
 
 \begin{description}[leftmargin=1.2em,itemsep=4pt]
 \item[Step 0 (identifiability).] For each family of test channels, count the
@@ -100,6 +109,8 @@ $\chi_F\in\{\chi,\chi+2\}$ approximating $E^{-1}$ and measure the
 \eta=\frac{\|\hat FE-\Id\|_F}{\|E-\Id\|_F}.
 \]
 $\eta=0$ removes all noise; $\eta=1$ is equivalent to no mitigation.
+\item[Step 3 (shot noise).] Repeat Steps 1 and 2 with the data estimated from
+a finite number of measurements (Section~\ref{sec:shots}).
 \end{description}
 Figure~\ref{fig:marginal} recalls how the data are obtained from the MPO.
 All norms are computed on the MPOs, without forming $4^N\times4^N$ matrices,
@@ -364,6 +375,7 @@ This is a property of the parametrisation, and the reason the fit starts in
 $x$.
 
 \subsection{Step 1: learning the channel}
+\label{sec:step1}
 
 \begin{figure}[!htb]
 \centering
@@ -590,6 +602,187 @@ channels where Newton--Schulz fails, $\eta$ is between $3\times10^{-15}$
 (floor) and $9\times10^{-14}$ (route B). Route B from
 the unconstrained fits leaves $\eta$ between $0.3$ and $400$.
 
+
+\subsection{Step 3: two-qubit data from a finite number of shots}
+\label{sec:shots}
+
+\paragraph{Measurement model.} For every pair of qubits $(i,j)$ and every
+setting $(P_i,P_j,M_i,M_j)\in\{X,Y,Z\}^4$ (81 settings), $K$ shots are taken:
+qubits $i$ and $j$ are prepared in eigenstates of $P_i$ and $P_j$ with random
+signs $s_i,s_j=\pm1$, the other qubits in any state; the channel is applied;
+and $M_i$ and $M_j$ are measured, with outcomes $o_i,o_j=\pm1$. An SSP channel
+connects only Pauli strings with the same support, so $u=s_io_i$ and
+$v=s_jo_j$ have the distribution
+\[
+p(u,v)=\tfrac14\Big(1+u\,E^{(i)}_{M_iP_i}+v\,E^{(j)}_{M_jP_j}
++uv\,E^{(ij)}_{M_iM_j,P_iP_j}\Big),
+\]
+whatever the signs and the state of the other qubits. The mean of $uv$ over
+the $K$ shots of a setting estimates an entry of the two-qubit block; the
+means of $u$ and $v$ estimate entries of the one-qubit blocks, and every
+one-qubit entry pools the $9(N-1)K$ shots of all pairs that contain its
+qubit. An entry estimated from $n$ shots has variance $(1-E^2)/n$. The
+simulation draws the outcome counts of each setting exactly from the
+two-qubit marginal (\texttt{shots.py}; its self-test checks the mean and
+variance), so its cost does not depend on $K$ and grows only as $N^2$. The
+pairs are measured one at a time, $81K\binom N2$ shots in all. Measuring
+disjoint pairs in parallel, as an experiment would, changes the correlations
+between the estimates of different pairs and not the statistics of each
+entry. The \emph{data error} $\|\hat m-m(E)\|/\|m(E)-m(\Id)\|$ measures the
+noise in the data on the scale of the signal.
+
+\paragraph{Estimation.} Each CPTP model is fitted by weighted least squares,
+with weights equal to the inverse standard deviation of each entry. The
+weights are first computed from the data, then from the fitted model, and
+the fit is repeated from there; weights computed from the data alone are too
+large for entries measured as exactly $\pm1$, which happens for nearly
+ideal entries at small $K$. Starts are tried until $\chi^2$ per degree of
+freedom is below 2; a correct model reaches about 1. The fit of the SSP
+Lindblad model to noisy data usually ends on the boundary of the CPTP set:
+the unconstrained optimum has negative Kossakowski eigenvalues or rates
+(Table~\ref{tab:positivity}). From there the fit continues in coordinates
+in which the constraints are bounds (eigenbasis and eigenvalues
+$\mu_q\ge0$ of each $c_q$, and the rates), by bounded trust-region least
+squares. This converges in seconds where the squared parametrisation of
+Section~\ref{sec:learners} takes minutes. Optimiser tolerances are $10^{-8}$,
+well below the statistical precision.
+
+\paragraph{Grid.} SSP Lindblad model on both Pauli--Lindblad families,
+$N\in\{4,6,8,10\}$; hidden-Markov model on Markov noise ($\chi=2$) and
+bursts, $N\in\{4,6,8\}$; $\varepsilon\in\{0.01,0.05\}$ (bursts: default
+parameters); three channels per setting; $K\in\{10^2,\dots,10^6\}$ with
+three independent data sets each, 1125 data sets in all. At $N=4$, ALS and
+ALS + CP repair are fitted to the same Markov and burst data. The grid ran on
+the QRC cluster (14 cores; 45 minutes for the Lindblad group, 3 hours for the
+Markov group, most of it in the positivity repair).
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/step3_shots.pdf}
+\caption{Step 3: channel error $e$ (top) and residual noise $\eta$ of route B at
+bond $\chi+2$ (bottom) against the number of shots per setting, for the SSP
+Lindblad model (left two columns) and the hidden-Markov model (right two
+columns). Median over three channels and three data sets. Solid:
+$\varepsilon=0.05$ (bursts: default parameters); dashed: $\varepsilon=0.01$.
+Dotted: $1/\sqrt K$.}
+\label{fig:shots}
+\end{figure}
+
+\begin{table}[!htb]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccccc@{}}
+\toprule
+& & & & \multicolumn{3}{c}{$K=10^4$} & \multicolumn{2}{c}{$K$ needed for} & &\\
+\cmidrule(lr){5-7}\cmidrule(lr){8-9}
+family & $\varepsilon$ & $N$ & parameters & data error & $e$ & ratio & $\eta=0.1$ & $\eta=0.01$ & $\chi^2/$dof & time (s)\\
+\midrule
+\tabinput{results/table_step3.tex}
+\bottomrule
+\end{tabular}}
+\caption{Step 3, medians over channels and data sets. Ratio: data error over
+channel error. $K$ needed: shots per setting at which the median $\eta$
+reaches the target, interpolated between the grid points; the total number of
+shots is $81K\binom N2$. Time: one fit (both passes) on one core.}
+\label{tab:shots}
+\end{table}
+
+\paragraph{Channel error.} Both models learn the channel at every $K$, with
+$\chi^2/$dof between 0.86 and 1.16 for 98\% of the fits
+(Fig.~\ref{fig:shots}, Table~\ref{tab:shots}). For $K\ge10^4$ the error
+falls as $1/\sqrt K$. It is smaller than the data error by a median factor
+of 9 for the SSP Lindblad model and 5 for the hidden-Markov model: the model
+has $O(N)$ parameters and averages the $O(N^2)$ data. The factor grows with
+$N$ for the Lindblad model, from 4--8 at $N=4$ to 9--13 at $N=10$, and $e$
+decreases slowly with $N$. Weak noise is harder on this relative scale: at
+$\varepsilon=0.01$ the same $K$ gives 2.5--5 times the error at
+$\varepsilon=0.05$, because the statistical error of an entry is set by $K$
+and the signal $\|E-\Id\|$ by $\varepsilon$. The hidden-Markov model at
+$\varepsilon=0.01$ is the slowest to reach the $1/\sqrt K$ regime; this is
+the setting with the weakly determined parameters of Step~0.
+
+\paragraph{Residual noise.} Route B leaves $\eta$ between 1.1 and 2.8 times
+$e$ (5\%--95\% range, $K\ge10^4$). The median factor grows from 1.2 at $N=4$
+to 1.9 at $N=10$: the inverse amplifies errors in the blocks of high weight,
+and there are more of them at larger $N$. Removing 90\% of the
+noise takes $2\times10^2$--$6\times10^3$ shots per setting for the Lindblad
+families and $2\times10^3$--$3\times10^4$ for Markov and burst noise; removing
+99\% takes $9\times10^4$--$7\times10^5$ for the Lindblad families,
+$2\times10^5$--$6\times10^5$ for Markov noise with $\varepsilon=0.05$ and
+bursts, and is not reached at $K=10^6$ for Markov noise with
+$\varepsilon=0.01$. The shots per
+setting needed decrease with $N$, while the total, $81K\binom N2$, grows: for
+Pauli--Lindblad noise with $\varepsilon=0.05$ and $\eta=0.1$, from
+$3.9\times10^5$ shots at $N=4$ to $1.3\times10^6$ at $N=10$.
+
+\begin{table}[!htb]
+\centering
+\small
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+$\varepsilon$ & $K$ & $e$, unconstrained & $e$, CPTP & ratio & negative eigenvalues and rates\\
+\midrule
+\tabinput{results/table_step3_positivity.tex}
+\bottomrule
+\end{tabular}
+\caption{Complete positivity under shot noise: the SSP Lindblad model fitted
+to the same data without and with the CPTP constraints (Pauli--Lindblad
+noise, $N=6$, one channel per $\varepsilon$, medians over three data sets;
+\texttt{check\_positivity\_shots.py}). Last column: how many of the
+$3N+9(N-1)$ Kossakowski eigenvalues and rates the unconstrained estimate
+makes negative.}
+\label{tab:positivity}
+\end{table}
+
+\paragraph{Complete positivity as a constraint on noisy data.}
+Table~\ref{tab:positivity} fits the SSP Lindblad model to the same data with
+and without the CPTP constraints. Without them the estimate has many
+negative rates at small $K$ (up to 27 of 63) and an error that follows
+$1/\sqrt K$ exactly. With them the error is smaller by a factor 1.6--1.8 at
+$K=100$ and 1.2--1.4 at $K=10^3$; the gain disappears by $K=10^4$, once
+the statistical error is below most rates. The constraint helps most for
+weak noise, where many true rates are close to zero. This is why the error of
+the CPTP fits in Fig.~\ref{fig:shots} falls slower than $1/\sqrt K$ at
+small $K$.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/step3_n4.pdf}
+\caption{Step 3 at $N=4$: channel error of the three learners on the same
+noisy data, against the data error (median over three channels and three
+data sets). Dotted: $1/\sqrt K$.}
+\label{fig:shots_n4}
+\end{figure}
+
+\begin{table}[!htb]
+\centering
+\small
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+family & $\varepsilon$ & $K$ & data error & $e$, ALS & $e$, ALS + CP & $e$, model\\
+\midrule
+\tabinput{results/table_step3_n4.tex}
+\bottomrule
+\end{tabular}
+\caption{Step 3 at $N=4$: median channel error of the three learners.}
+\label{tab:shots_n4}
+\end{table}
+
+\paragraph{Comparison with the MPO fits at $N=4$.} On the same data
+(Fig.~\ref{fig:shots_n4}, Table~\ref{tab:shots_n4}), the unconstrained ALS
+fit is erratic: its error exceeds the data error for $K\le10^3$ (and again
+for bursts at $K\ge10^5$) and does not decrease steadily with $K$, because
+the data do not determine its bulk cores. The positivity repair brings it to
+about half the data error, with a $1/\sqrt K$ decay; for bursts at large $K$
+it approaches the data error, as the error approaches the limit of the
+repair with exact data (Section~\ref{sec:step1}). Noisy data are in general not
+consistent with any CPTP channel, so the repair stops with a negative Choi
+part (median $\|C_-\|_F/\|C\|_F=0.009$). The hidden-Markov model is more
+accurate than the repaired fit on every one of the 135 data sets, by a
+median factor 2.3 (smallest 1.3, 95th percentile 4.6), and is CPTP by
+construction.
+
 %=====================================================================
 \section{Discussion and next steps}
 
@@ -601,15 +794,18 @@ depending on how strongly positivity constrains the high-weight blocks. With a
 model that matches the structure of the noise and is CPTP by construction, the
 channel is recovered to round-off: by the hidden-Markov model in 40 of 44 cases
 at $N=4$ and in every case at $N=6$--$10$, and by the SSP Lindblad model in all
-96 cases at $N=4$--$10$. Route A cannot use
+96 cases at $N=4$--$10$. With shot noise the same models reach $1/\sqrt K$
+accuracy with an error several times smaller than that of the data, and
+complete positivity reduces the error further at small $K$. Route A cannot use
 positivity, because the inverse of a noise channel is not completely positive;
 route B can, and should be used for Step~2.
 
 \paragraph{Limitations.}
 \begin{itemize}
-\item The data are exact. The weakly determined directions of the
-hidden-Markov model (singular values $10^{-5}$) and the small CP-allowed set suggest that shot
-noise will matter most for weak noise.
+\item Shot noise is simulated for an SSP channel, pair by pair, with the
+same number of shots for every setting. Real noise is not exactly SSP, and an
+experiment would measure disjoint pairs in parallel and could allocate shots
+unevenly.
 \item The CP repair needs the dense Choi matrix ($N\le5$) and is slow for
 $\chi=4$ (median 22 minutes per channel, up to 71). A scalable version needs
 the positivity constraint in MPO form, for example a locally purified
@@ -631,15 +827,14 @@ then unknown; this is untested.
 
 \paragraph{Next steps.}
 \begin{enumerate}
-\item Step 3: add shot noise to the marginals and repeat route B with both
-models and with the CP repair; measure $\eta$ against the number of shots per
-marginal. The well-conditioned SSP Lindblad model should be the least
-sensitive, the hidden-Markov model at weak noise the most.
 \item Fit each model to noise outside its family (for example the Lindblad
 model to burst noise) to see how a model mismatch shows up in the data
 residual and in $\eta$.
 \item A scalable positivity constraint (locally purified MPO) to replace the
 dense repair.
+\item A measurement design for an experiment: disjoint pairs measured in
+parallel, and shots allocated to the settings that determine the parameters
+worst, with the $\chi^2$ test of Step~3 as a check of the model.
 \end{enumerate}
 
 \paragraph{Reproducing the results.} In \texttt{ssp\_learning/}:
@@ -650,6 +845,10 @@ cores for the groups \texttt{main}, \texttt{n5}, \texttt{scaling}, resuming
 from the saved results if interrupted. The group \texttt{generator}
 (Section~\ref{sec:lindblad}) ran on the QRC cluster with
 \texttt{submit\_ssp\_learning.slurm}, whose header gives the command;
+\item \texttt{python run\_shots.py [groups]}: Step 3, about 23 core-hours, run on
+the cluster with \texttt{SSP\_SCRIPT=run\_shots.py};
+\item \texttt{python check\_positivity\_shots.py}: Table~\ref{tab:positivity},
+about a minute;
 \item \texttt{python make\_figures.py}: figures and tables;
 \item \texttt{python ssp.py}: self-tests, 15 checks against dense linear
 algebra.

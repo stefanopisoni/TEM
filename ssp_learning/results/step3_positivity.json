@@ -1,0 +1,302 @@
+[
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 100,
+  "rep": 0,
+  "e_cptp": 0.13162438668115603,
+  "e_unconstrained": 0.17521328747468895,
+  "negative": 23,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 100,
+  "rep": 1,
+  "e_cptp": 0.10825304111227224,
+  "e_unconstrained": 0.2340425054018513,
+  "negative": 24,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 100,
+  "rep": 2,
+  "e_cptp": 0.13324846617916797,
+  "e_unconstrained": 0.21019915539566028,
+  "negative": 22,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 1000,
+  "rep": 0,
+  "e_cptp": 0.04310994138290959,
+  "e_unconstrained": 0.05745154974818225,
+  "negative": 17,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 1000,
+  "rep": 1,
+  "e_cptp": 0.05248675435024794,
+  "e_unconstrained": 0.06978868176788143,
+  "negative": 18,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 1000,
+  "rep": 2,
+  "e_cptp": 0.053108258458536964,
+  "e_unconstrained": 0.06179421861302945,
+  "negative": 11,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 10000,
+  "rep": 0,
+  "e_cptp": 0.014606075937076973,
+  "e_unconstrained": 0.017876126326722183,
+  "negative": 6,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 10000,
+  "rep": 1,
+  "e_cptp": 0.01774951621244745,
+  "e_unconstrained": 0.01847566646735906,
+  "negative": 4,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 10000,
+  "rep": 2,
+  "e_cptp": 0.018551256630966843,
+  "e_unconstrained": 0.01939810109522361,
+  "negative": 4,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 100000,
+  "rep": 0,
+  "e_cptp": 0.005462222342499103,
+  "e_unconstrained": 0.005595236680702619,
+  "negative": 1,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 100000,
+  "rep": 1,
+  "e_cptp": 0.005868019367002929,
+  "e_unconstrained": 0.005995638468148153,
+  "negative": 3,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 100000,
+  "rep": 2,
+  "e_cptp": 0.005785590811215525,
+  "e_unconstrained": 0.005862653339470758,
+  "negative": 2,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 1000000,
+  "rep": 0,
+  "e_cptp": 0.0018222874940861495,
+  "e_unconstrained": 0.0018517072358026072,
+  "negative": 1,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 1000000,
+  "rep": 1,
+  "e_cptp": 0.0018978910765177091,
+  "e_unconstrained": 0.001905385118489737,
+  "negative": 1,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.05,
+  "seed": 11,
+  "shots": 1000000,
+  "rep": 2,
+  "e_cptp": 0.0017578712984795885,
+  "e_unconstrained": 0.001788365951204282,
+  "negative": 2,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 100,
+  "rep": 0,
+  "e_cptp": 0.34305845320318173,
+  "e_unconstrained": 0.6304528216969644,
+  "negative": 27,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 100,
+  "rep": 1,
+  "e_cptp": 0.3761761549810116,
+  "e_unconstrained": 0.6543035943959598,
+  "negative": 27,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 100,
+  "rep": 2,
+  "e_cptp": 0.28873266251777935,
+  "e_unconstrained": 0.6037426207649904,
+  "negative": 26,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 1000,
+  "rep": 0,
+  "e_cptp": 0.1659424793125548,
+  "e_unconstrained": 0.1989994278916383,
+  "negative": 18,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 1000,
+  "rep": 1,
+  "e_cptp": 0.1404635664030544,
+  "e_unconstrained": 0.21242117479047387,
+  "negative": 22,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 1000,
+  "rep": 2,
+  "e_cptp": 0.14424975363289808,
+  "e_unconstrained": 0.17873116415272927,
+  "negative": 24,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 10000,
+  "rep": 0,
+  "e_cptp": 0.04944103279207891,
+  "e_unconstrained": 0.056662593509553334,
+  "negative": 11,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 10000,
+  "rep": 1,
+  "e_cptp": 0.058445745684176056,
+  "e_unconstrained": 0.0622071107422012,
+  "negative": 13,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 10000,
+  "rep": 2,
+  "e_cptp": 0.0594137313396006,
+  "e_unconstrained": 0.06382423114469818,
+  "negative": 12,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 100000,
+  "rep": 0,
+  "e_cptp": 0.01608407926569288,
+  "e_unconstrained": 0.01624421038182384,
+  "negative": 3,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 100000,
+  "rep": 1,
+  "e_cptp": 0.018956059704297607,
+  "e_unconstrained": 0.019830646705131016,
+  "negative": 4,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 100000,
+  "rep": 2,
+  "e_cptp": 0.017751751765370017,
+  "e_unconstrained": 0.01869657956401024,
+  "negative": 4,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 1000000,
+  "rep": 0,
+  "e_cptp": 0.006060086125614776,
+  "e_unconstrained": 0.006060086124651002,
+  "negative": 0,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 1000000,
+  "rep": 1,
+  "e_cptp": 0.006333399566130349,
+  "e_unconstrained": 0.00636475178187897,
+  "negative": 3,
+  "n_constraints": 63
+ },
+ {
+  "eps": 0.01,
+  "seed": 12,
+  "shots": 1000000,
+  "rep": 2,
+  "e_cptp": 0.005908390577078684,
+  "e_unconstrained": 0.005911420203765763,
+  "negative": 1,
+  "n_constraints": 63
+ }
+]

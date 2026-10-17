@@ -42,7 +42,7 @@ python ssp.py                     # self-test, a few seconds
 python run_identifiability.py     # Step 0 -> results/step0.json, ~2 min
 python run_learning.py            # Steps 1-2 -> results/step12.json, ~4 h on 8 cores (resumes)
 python run_learning.py main       # only some groups: main | n5 | scaling | generator
-python run_shots.py               # Step 3 -> results/step3.json, ~7 CPU-h: use the cluster
+python run_shots.py               # Step 3 -> results/step3.json, ~23 core-h: use the cluster
 python make_figures.py            # figures/*.pdf and results/tables.tex
 ```
 

@@ -1,5 +1,6 @@
-"""Figures and LaTeX tables for ssp_results.pdf, from results/step0.json and
-results/step12.json.  Writes figures/*.pdf and results/tables.tex."""
+"""Figures and LaTeX tables for ssp_results.pdf, from results/step0.json,
+results/step12.json and (if present) results/step3.json.  Writes
+figures/*.pdf and results/table_*.tex."""
 
 import json
 import os
@@ -388,6 +389,182 @@ def tables(recs, s0):
             f.write(body + '\n')
 
 
+# --- Step 3: shot noise ---------------------------------------------------------
+STEP3_FAMS = (('spl', 'Pauli–Lindblad'), ('lindblad', 'general Lindblad'),
+              ('markov', 'Markov $\\chi=2$'), ('burst', 'burst'))
+N_COLORS = {4: '#fdae6b', 6: '#f16913', 8: '#d94801', 10: '#7f2704'}
+
+
+def load_step3():
+    path = os.path.join(RES, 'step3.json')
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        return [r for r in json.load(f) if 'error' not in r]
+
+
+def step3_series(rs, which, shots):
+    """Median over channels and realisations of a per-run quantity, per K."""
+    out = []
+    for K in shots:
+        vals = []
+        for r in rs:
+            for run in r['runs']:
+                if run['shots'] != K:
+                    continue
+                if which == 'data':
+                    vals.append(run['data_error'])
+                elif which.startswith('eta_'):
+                    src = which[4:]
+                    if src in run:
+                        vals.append(run[src]['eta_B'][str(r['chi'] + 2)])
+                elif which in run:
+                    vals.append(run[which]['error'])
+        vals = np.array(vals, dtype=float)
+        vals = vals[np.isfinite(vals)]
+        out.append(np.median(vals) if len(vals) else np.nan)
+    return np.array(out)
+
+
+def _sqrt_guide(ax, shots, top):
+    k = np.array([shots[0], shots[-1]], dtype=float)
+    ax.plot(k, top * np.sqrt(k[0] / k), color='#999999', lw=0.8, ls=':')
+
+
+def fig_step3_shots(rs3):
+    shots = sorted({run['shots'] for r in rs3 for run in r['runs']})
+    fig, axes = plt.subplots(2, 4, figsize=(7.2, 4.1), sharex=True, sharey='row')
+    for col, (fam, title) in enumerate(STEP3_FAMS):
+        rs = [r for r in rs3 if r['family'] == fam]
+        for row, which in enumerate(('model', 'eta_model')):
+            ax = axes[row, col]
+            for n in sorted({r['n'] for r in rs}):
+                for eps, ls in ((0.05, '-'), (0.01, '--'), (None, '-')):
+                    sub = [r for r in rs if r['n'] == n and r['kw'].get('eps') == eps]
+                    if not sub:
+                        continue
+                    ax.plot(shots, step3_series(sub, which, shots), color=N_COLORS[n], ls=ls,
+                            marker='o', ms=2.5, lw=1, label=f'$N={n}$' if ls == '-' else None)
+            _sqrt_guide(ax, shots, 1.0)
+            ax.axhline(1, color='k', lw=0.5, ls='-', alpha=0.3)
+            ax.set_xscale('log')
+            ax.set_yscale('log')
+            if row == 0:
+                ax.set_title(title)
+            else:
+                ax.set_xlabel('shots per setting $K$')
+        axes[0, col].legend(frameon=False, fontsize=6, loc='lower left')
+    axes[0, 0].set_ylabel('channel error $e$')
+    axes[1, 0].set_ylabel(r'residual noise $\eta$ (route B)')
+    fig.tight_layout()
+    fig.savefig(os.path.join(FIG, 'step3_shots.pdf'))
+    plt.close(fig)
+
+
+def fig_step3_n4(rs3):
+    rs3 = [r for r in rs3 if r['als']]
+    if not rs3:
+        return
+    shots = sorted({run['shots'] for r in rs3 for run in r['runs']})
+    groups = [('Markov $\\chi=2$, $\\varepsilon=0.01$',
+               lambda r: r['family'] == 'markov' and r['kw']['eps'] == 0.01),
+              ('Markov $\\chi=2$, $\\varepsilon=0.05$',
+               lambda r: r['family'] == 'markov' and r['kw']['eps'] == 0.05),
+              ('burst', lambda r: r['family'] == 'burst')]
+    fig, axes = plt.subplots(1, 3, figsize=(7.0, 2.5), sharey=True)
+    for ax, (title, sel) in zip(axes, groups):
+        rs = [r for r in rs3 if sel(r)]
+        ax.plot(shots, step3_series(rs, 'data', shots), color='k', lw=1, ls='--', label='data error')
+        ax.plot(shots, step3_series(rs, 'als', shots), color=C_ALS, marker='o', ms=3, lw=1, label='ALS')
+        ax.plot(shots, step3_series(rs, 'cp', shots), color=C_CP, marker='s', ms=3, lw=1,
+                label='ALS + CP repair')
+        ax.plot(shots, step3_series(rs, 'model', shots), color=C_MODEL, marker='^', ms=3, lw=1,
+                label='hidden-Markov model')
+        _sqrt_guide(ax, shots, 1.0)
+        ax.set_xscale('log')
+        ax.set_yscale('log')
+        ax.set_title(title)
+        ax.set_xlabel('shots per setting $K$')
+    axes[0].set_ylabel('channel error $e$ ($N=4$)')
+    h, l = axes[0].get_legend_handles_labels()
+    fig.legend(h, l, loc='lower center', ncol=4, frameon=False)
+    fig.tight_layout(rect=(0, 0.1, 1, 1))
+    fig.savefig(os.path.join(FIG, 'step3_n4.pdf'))
+    plt.close(fig)
+
+
+def shots_to_reach(shots, med, target):
+    """K at which the median curve `med` reaches `target`, by log-log
+    interpolation between grid points; a LaTeX string."""
+    shots = np.asarray(shots, dtype=float)
+    if med[0] <= target:
+        return f'$<10^{{{int(np.log10(shots[0]))}}}$'
+    for i in range(len(shots) - 1):
+        if med[i] > target >= med[i + 1]:
+            t = np.log(med[i] / target) / np.log(med[i] / med[i + 1])
+            return sci(np.exp(np.log(shots[i]) + t * np.log(shots[i + 1] / shots[i])))
+    return f'$>10^{{{int(np.log10(shots[-1]))}}}$'
+
+
+def tables_step3(rs3):
+    """Per setting: data error and e at K = 10^4, their ratio, K needed for
+    eta = 0.1 and 0.01, chi^2/dof and fit time (medians)."""
+    rows = []
+    for fam, title in STEP3_FAMS:
+        rs = [r for r in rs3 if r['family'] == fam]
+        for eps in sorted({r['kw'].get('eps', -1) for r in rs}):
+            for n in sorted({r['n'] for r in rs}):
+                sub = [r for r in rs if r['n'] == n and r['kw'].get('eps', -1) == eps]
+                if not sub:
+                    continue
+                shots = sorted({run['shots'] for r in sub for run in r['runs']})
+                i4 = shots.index(10 ** 4)
+                d4 = step3_series(sub, 'data', shots)[i4]
+                e4 = step3_series(sub, 'model', shots)[i4]
+                eta = step3_series(sub, 'eta_model', shots)
+                chi2 = np.median([run['model']['chi2_dof'] for r in sub for run in r['runs']])
+                secs = np.median([run['model']['seconds'] for r in sub for run in r['runs']])
+                rows.append(f"{title} & {'--' if eps < 0 else eps} & {n} & {sub[0]['n_params']} & "
+                            f"{sci(d4)} & {sci(e4)} & {d4 / e4:.0f} & "
+                            f"{shots_to_reach(shots, eta, 0.1)} & {shots_to_reach(shots, eta, 0.01)} & "
+                            f"{chi2:.2f} & {secs:.0f}\\\\")
+    with open(os.path.join(RES, 'table_step3.tex'), 'w') as f:
+        f.write('\n'.join(rows) + '\n')
+    # N = 4 comparison at each K
+    rows = []
+    n4 = [r for r in rs3 if r['als']]
+    for fam, title in STEP3_FAMS:
+        for eps in sorted({r['kw'].get('eps', -1) for r in n4 if r['family'] == fam}):
+            sub = [r for r in n4 if r['family'] == fam and r['kw'].get('eps', -1) == eps]
+            shots = sorted({run['shots'] for r in sub for run in r['runs']})
+            med = {w: step3_series(sub, w, shots) for w in ('data', 'als', 'cp', 'model')}
+            for i, K in enumerate(shots):
+                rows.append(f"{title} & {'--' if eps < 0 else eps} & $10^{{{int(np.log10(K))}}}$ & "
+                            + ' & '.join(sci(med[w][i]) for w in ('data', 'als', 'cp', 'model'))
+                            + '\\\\')
+    with open(os.path.join(RES, 'table_step3_n4.tex'), 'w') as f:
+        f.write('\n'.join(rows) + '\n')
+
+
+def table_step3_positivity():
+    path = os.path.join(RES, 'step3_positivity.json')
+    if not os.path.exists(path):
+        return
+    with open(path) as f:
+        recs = json.load(f)
+    rows = []
+    for eps in sorted({r['eps'] for r in recs}, reverse=True):
+        for K in sorted({r['shots'] for r in recs}):
+            sub = [r for r in recs if r['eps'] == eps and r['shots'] == K]
+            eu = np.median([r['e_unconstrained'] for r in sub])
+            ec = np.median([r['e_cptp'] for r in sub])
+            neg = np.median([r['negative'] for r in sub])
+            rows.append(f"{eps} & $10^{{{int(np.log10(K))}}}$ & {sci(eu)} & {sci(ec)} & "
+                        f"{eu / ec:.2f} & {neg:.0f} of {sub[0]['n_constraints']}\\\\")
+    with open(os.path.join(RES, 'table_step3_positivity.tex'), 'w') as f:
+        f.write('\n'.join(rows) + '\n')
+
+
 def main():
     recs, s0 = load()
     fig_step1_families(recs)
@@ -399,6 +576,12 @@ def main():
     if any(r['group'] == 'generator' for r in recs):
         fig_generator(recs)
     tables(recs, s0)
+    rs3 = load_step3()
+    if rs3:
+        fig_step3_shots(rs3)
+        fig_step3_n4(rs3)
+        tables_step3(rs3)
+    table_step3_positivity()
 
 
 if __name__ == '__main__':
