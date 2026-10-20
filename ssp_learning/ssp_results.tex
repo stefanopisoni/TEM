@@ -17,7 +17,7 @@
 \titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.6em}{}
 \pagestyle{fancy}\fancyhf{}
 \fancyhead[L]{\small\color{accent} SSP learning: results of Steps 1--3}
-\fancyhead[R]{\small\color{accent} 16 October 2026}
+\fancyhead[R]{\small\color{accent} 20 October 2026}
 \fancyfoot[C]{\small\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
 \setlist{itemsep=2pt,topsep=4pt}
@@ -35,7 +35,7 @@
 {\LARGE\bfseries\color{accent} Learning physical SSP noise from\\[3pt]
 two-qubit marginals}\\[6pt]
 {\large Steps 1--3 of the revised plan: methods and results}\\[4pt]
-{\small TEM project, code in \texttt{ssp\_learning/} \quad$\cdot$\quad 16 October 2026}
+{\small TEM project, code in \texttt{ssp\_learning/} \quad$\cdot$\quad 20 October 2026}
 \end{center}
 \vspace{2pt}\hrule\vspace{10pt}
 
@@ -83,6 +83,15 @@ noise, and 99\% with $9\times10^4$--$7\times10^5$ for Pauli--Lindblad noise.
 Imposing complete positivity reduces the error by up to a factor 1.8 at
 small $K$. At $N=4$ the hidden-Markov model is 2.3 times more accurate
 (median) than ALS with the positivity repair.
+\item Model mismatch (Section~\ref{sec:mismatch}). Fitted to noise of the
+other family, each model leaves a residual noise of 1--11\% that does not
+decrease with $K$; the $\chi^2$ of the fit reveals the mismatch at
+$10^4$--$10^6$ shots per setting, and choosing the model with the smaller
+$\chi^2$ selects the right one in every case. Amplitude damping and ZZ
+crosstalk break the SSP assumption. The model of the right family then
+learns the SSP part of the channel, its $\chi^2$ stays near 1, and
+mitigation leaves $\eta$ about twice the size of the non-SSP part. A null test computed
+from the same shots detects these errors at $10^3$--$10^5$ shots per setting.
 \end{enumerate}
 %=====================================================================
 \section{What was tested}
@@ -783,6 +792,141 @@ accurate than the repaired fit on every one of the 135 data sets, by a
 median factor 2.3 (smallest 1.3, 95th percentile 4.6), and is CPTP by
 construction.
 
+
+\subsection{Model mismatch and noise that is not SSP}
+\label{sec:mismatch}
+
+So far every test channel belonged to the family of the model fitted to it.
+Here both models are fitted to every channel, including channels outside
+both families and channels that are not SSP.
+
+\paragraph{True channels} ($N=6$, \texttt{run\_mismatch.py}).
+\begin{itemize}
+\item \emph{Other family}: Markov ($\chi=2$, $\varepsilon=0.05$) and burst
+noise, in the family of the hidden-Markov model only; Pauli--Lindblad and
+general Lindblad noise ($\varepsilon=0.05$), in the family of the SSP
+Lindblad model only. Three channels each.
+\item \emph{Correlated rotations}: local noise (rotation and Pauli channel,
+$\varepsilon=0.05$), then on every nearest-neighbour pair a rotation of both
+qubits by a common Gaussian angle $\theta\sim N(0,\sigma^2)$ about a random
+axis on each qubit, $\sigma\in\{0.1,0.2,0.4\}$. The channel is a mixture of
+product unitaries, so it is SSP and CPTP, and it mixes, for example, $XX$
+with $YY$: it lies in neither family. Three channels each.
+\item \emph{Not SSP}: Pauli--Lindblad or Markov noise followed by amplitude
+damping on every qubit (decay probability $\gamma\in\{0.005,0.02,0.08\}$,
+non-unital), or by $e^{-i\phi ZZ/2}$ on every nearest-neighbour pair
+($\phi\in\{0.01,0.03,0.1\}$, an entangling coherent error). Two channels
+each.
+\end{itemize}
+The size of the non-SSP part is the \emph{SSP violation}
+$\|E-P_{\rm SSP}(E)\|_F/\|E-\Id\|_F$, where $P_{\rm SSP}$ masks every core
+with the SSP pattern; this is the orthogonal projection onto SSP maps, so the
+violation is the smallest channel error any SSP estimate can have. Each
+channel is fitted from exact data and from $K\in\{10^3,\dots,10^6\}$ shots
+per setting (three data sets each).
+
+\paragraph{Shots for a channel that is not SSP, and a null test.} For a
+general channel the other qubits must be prepared in random Pauli
+eigenstates; on average they are then maximally mixed. With random signs,
+every product $o^\alpha s^\beta$ of outcomes on $\alpha\subseteq\{i,j\}$ and
+signs on $\beta\subseteq\{i,j\}$ is an unbiased $\pm1$ estimate of the PTM
+entry with $M$ on $\alpha$ and $P$ on $\beta$. The products with
+$\alpha=\beta$ give the SSP data as before. The nine others estimate entries
+that vanish for every SSP channel: non-unital entries ($\beta=\emptyset$) and
+entries that change the support. Their $\chi^2$, each estimate divided by its
+standard deviation under the SSP hypothesis, is a null test of the SSP
+assumption from the same shots ($3N+135\binom N2=2043$ entries at $N=6$).
+For SSP channels its $p$-values are uniform (\texttt{shots.selftest\_general}).
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/mismatch.pdf}
+\caption{Model mismatch at $N=6$. Top: residual noise $\eta$ of route B;
+bottom: the statistic that reveals the mismatch. Other family: solid, the
+model of the channel's family; dashed, the other model. Correlated rotations:
+solid, SSP Lindblad model; dashed, hidden-Markov model. Amplitude damping and
+ZZ crosstalk: the model of the base family, on Pauli--Lindblad (solid) or
+Markov (dashed) noise; dotted lines, the SSP violation; bottom, the null
+test. Medians over channels and data sets.}
+\label{fig:mismatch}
+\end{figure}
+
+\begin{table}[!htb]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+& & \multicolumn{2}{c}{data residual} & \multicolumn{2}{c}{$e$} & \multicolumn{2}{c}{$\eta$}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+true channel & SSP violation & Lindblad & hidden-Markov & Lindblad & hidden-Markov & Lindblad & hidden-Markov\\
+\midrule
+\tabinput{results/table_mismatch_exact.tex}
+\bottomrule
+\end{tabular}}
+\caption{Model mismatch with exact data ($N=6$, medians over channels). Data
+residual: $\|m(\hat E)-m(E)\|/\|m(E)-m(\Id)\|$.}
+\label{tab:mismatch_exact}
+\end{table}
+
+\begin{table}[!htb]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+& \multicolumn{3}{c}{$K$ that reveals the mismatch, by} & \multicolumn{2}{c}{$\eta$, selected model} & selected at\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}
+true channel & $\chi^2$, Lindblad & $\chi^2$, hidden-Markov & null test & $K=10^4$ & $K=10^6$ & $K=10^6$\\
+\midrule
+\tabinput{results/table_mismatch_shots.tex}
+\bottomrule
+\end{tabular}}
+\caption{Model mismatch with shot noise. $K$ that reveals the mismatch: the
+smallest $K$ at which at least half of the data sets give $p<0.01$.
+Selected model: the one with the smaller $\chi^2$, and how often it is
+chosen at $K=10^6$.}
+\label{tab:mismatch_shots}
+\end{table}
+
+\paragraph{Noise of the other family.} With exact data each model fits the
+other family's noise with a data residual of 0.4--3\% and a channel error of
+0.5--6\% (Table~\ref{tab:mismatch_exact}). The SSP Lindblad model describes
+Markov noise well ($\eta=0.9\%$) and bursts less well ($\eta=7.5\%$); the
+hidden-Markov model leaves $\eta\approx10\%$ on Pauli--Lindblad noise, which
+it cannot represent with two hidden states. With shots, the residual noise of
+the wrong model stops decreasing at this level (Fig.~\ref{fig:mismatch}),
+and its $\chi^2$ grows linearly in $K$ once the statistical error is smaller
+than the misfit: the mismatch is revealed at $K=10^4$--$10^6$
+(Table~\ref{tab:mismatch_shots}). The model of the right family keeps
+$\chi^2/\mathrm{dof}\approx1$, so selecting the model with the smaller
+$\chi^2$ picks it in every data set at $K=10^6$.
+
+\paragraph{Correlated rotations.} Neither model contains this noise. With
+exact data the hidden-Markov model, which can approximate a random common
+angle by two hidden states, leaves $\eta=2$, 5 and 19\% for
+$\sigma=0.1,0.2,0.4$, and the SSP Lindblad model 3, 10 and 30\%. The
+$\chi^2$ of the better model reveals the misfit at $K=10^6$, $10^5$ and
+$10^4$; the null test correctly finds nothing, because the channel is SSP.
+This is noise that the learning models of this report do not cover and that
+the 2-local SSP channel circuit of the next step would.
+
+\paragraph{Noise that is not SSP.} For every perturbed channel the model of
+the base family has a channel error equal to the SSP violation within 10\%:
+it learns the SSP part of the channel, and the error is the part that no SSP
+channel can represent. The data residual of the model of the base family is small
+($10^{-12}$ for amplitude damping on Pauli--Lindblad noise, whose SSP part the
+Lindblad model contains exactly; $10^{-4}$--$10^{-2}$ otherwise), and its
+$\chi^2$ stays near 1 up to $K=10^6$ except for the strongest ZZ error. The
+fit therefore cannot detect these errors. Mitigation with the learned inverse
+leaves $\eta$ equal to 1.6--2.4 times the violation, between 1.5\% and 41\%.
+The null test detects them: at $K=10^3$ for violations of 3\% or more in
+amplitude damping and 20\% in ZZ, at $10^4$ for the weakest amplitude
+damping (violation 1\%) and for $\phi=0.03$, and at $10^4$--$10^5$ for
+$\phi=0.01$ (violation 2--3\%). Amplitude damping is easier to detect than ZZ crosstalk
+of the same size because its non-unital entries are one-qubit entries, pooled
+over all pairs.
+
 %=====================================================================
 \section{Discussion and next steps}
 
@@ -796,20 +940,22 @@ channel is recovered to round-off: by the hidden-Markov model in 40 of 44 cases
 at $N=4$ and in every case at $N=6$--$10$, and by the SSP Lindblad model in all
 96 cases at $N=4$--$10$. With shot noise the same models reach $1/\sqrt K$
 accuracy with an error several times smaller than that of the data, and
-complete positivity reduces the error further at small $K$. Route A cannot use
+complete positivity reduces the error further at small $K$. When the noise
+lies outside a model's family the $\chi^2$ of the fit shows it and selects
+between the models; when the noise is not SSP the fit cannot show it, and the
+null test from the same shots can. Route A cannot use
 positivity, because the inverse of a noise channel is not completely positive;
 route B can, and should be used for Step~2.
 
 \paragraph{Limitations.}
 \begin{itemize}
-\item Shot noise is simulated for an SSP channel, pair by pair, with the
-same number of shots for every setting. Real noise is not exactly SSP, and an
-experiment would measure disjoint pairs in parallel and could allocate shots
-unevenly.
+\item Shot noise is simulated pair by pair, with the same number of shots
+for every setting; an experiment would measure disjoint pairs in parallel
+and could allocate shots unevenly. Errors in state preparation and
+measurement are not included.
 \item The CP repair needs the dense Choi matrix ($N\le5$) and is slow for
-$\chi=4$ (median 22 minutes per channel, up to 71). A scalable version needs
-the positivity constraint in MPO form, for example a locally purified
-parametrisation.
+$\chi=4$ (median 22 minutes per channel, up to 71). It is retired, with the
+generic MPO and route A, in favour of the CPTP models.
 \item Each model covers one kind of noise. The hidden-Markov model covers
 noise driven by a classical hidden chain (Markov, bursts, product) and does
 not represent Pauli--Lindblad noise; its edge-emission extension is not
@@ -819,19 +965,19 @@ not contain correlated dissipators with off-diagonal two-qubit Kossakowski
 entries, longer-range correlations, or classical mixtures of Lindblad
 channels. Noise from a device may need a combination of the two, or a choice
 between them made from the data.
-\item The test channels belong to the model being fitted. A model fitted to
-noise outside its family will leave a data residual, and the channel error is
-then unknown; this is untested.
+\item Amplitude damping and ZZ crosstalk, two of the commonest errors in
+devices, are not SSP. The SSP models learn the rest of the channel and leave
+these errors unmitigated; the null test only reports them.
 \item One noise layer and $N\le10$.
 \end{itemize}
 
 \paragraph{Next steps.}
 \begin{enumerate}
-\item Fit each model to noise outside its family (for example the Lindblad
-model to burst noise) to see how a model mismatch shows up in the data
-residual and in $\eta$.
-\item A scalable positivity constraint (locally purified MPO) to replace the
-dense repair.
+\item A single model for both families and beyond: a product of two-qubit
+CPTP channels on the edges of a noise graph read off the data, with classical
+mixtures for Markov-type correlations. Since the same shots also measure the
+non-SSP entries, the model should include local non-unital dissipators and
+coherent two-qubit terms such as ZZ, and be fitted to all measured entries.
 \item A measurement design for an experiment: disjoint pairs measured in
 parallel, and shots allocated to the settings that determine the parameters
 worst, with the $\chi^2$ test of Step~3 as a check of the model.
@@ -849,9 +995,12 @@ from the saved results if interrupted. The group \texttt{generator}
 the cluster with \texttt{SSP\_SCRIPT=run\_shots.py};
 \item \texttt{python check\_positivity\_shots.py}: Table~\ref{tab:positivity},
 about a minute;
+\item \texttt{python run\_mismatch.py [groups]}: Section~\ref{sec:mismatch},
+about 17 core-hours, run on the cluster with
+\texttt{SSP\_SCRIPT=run\_mismatch.py};
 \item \texttt{python make\_figures.py}: figures and tables;
-\item \texttt{python ssp.py}: self-tests, 15 checks against dense linear
-algebra.
+\item \texttt{python ssp.py}: self-tests, 18 checks against dense linear
+algebra; \texttt{python shots.py}: tests of the two samplers.
 \end{itemize}
 
 \begin{thebibliography}{9}

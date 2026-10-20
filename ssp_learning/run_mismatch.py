@@ -22,7 +22,7 @@ chi_model + 2, fit time.
 
 Writes results/mismatch.json (or $SSP_RESULTS), resuming from it;
 $SSP_WORKERS processes (default 8).  `python run_mismatch.py <group> ...`
-runs only the named groups.  About 3 core-hours: run on the cluster
+runs only the named groups.  About 17 core-hours: run on the cluster
 (submit_ssp_learning.slurm with SSP_SCRIPT=run_mismatch.py).
 """
 

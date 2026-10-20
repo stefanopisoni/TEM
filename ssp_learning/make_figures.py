@@ -565,6 +565,160 @@ def table_step3_positivity():
         f.write('\n'.join(rows) + '\n')
 
 
+# --- model mismatch -------------------------------------------------------------
+MM_MODELS = (('lindblad', 'Lindblad'), ('markov', 'hidden-Markov'))
+MM_DOF = {'lindblad': lambda n: 9 * n + 81 * n * (n - 1) // 2 - (9 * n + 9 * (n - 1)),
+          'markov': lambda n: 9 * n + 81 * n * (n - 1) // 2 - (1 + 2 * (n - 1) + 12 * n)}
+
+
+def load_mismatch():
+    path = os.path.join(RES, 'mismatch.json')
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        return [r for r in json.load(f) if 'error' not in r]
+
+
+def mm_label(t):
+    base = {'markov': 'Markov', 'burst': 'burst', 'spl': 'Pauli–Lindblad',
+            'lindblad': 'general Lindblad', 'corrot': 'corr. rotations'}[t['family']]
+    if t['family'] == 'corrot':
+        return f"{base}, $\\sigma={t['sigma']}$"
+    if 'kind' in t:
+        par = r'\gamma' if t['kind'] == 'ad' else r'\phi'
+        kind = 'ampl. damping' if t['kind'] == 'ad' else 'ZZ'
+        return f"{base} + {kind}, ${par}={t['strength']}$"
+    return base
+
+
+def mm_settings(rm):
+    out = []
+    for r in rm:
+        key = json.dumps(r['truth'], sort_keys=True)
+        if key not in [k for k, _ in out]:
+            out.append((key, r['truth']))
+    return out
+
+
+def mm_p(run, name, n):
+    from scipy.stats import chi2
+    dof = MM_DOF[name](n)
+    return float(chi2.sf(run[name]['chi2_dof'] * dof, dof))
+
+
+def mm_selected(run):
+    return min((m for m, _ in MM_MODELS), key=lambda m: run[m]['chi2_dof'])
+
+
+def detect_k(rs, pfun, shots, alpha=0.01):
+    """Smallest K at which at least half of the data sets give p < alpha."""
+    for K in shots:
+        ps = [pfun(run, r['n']) for r in rs for run in r['runs'] if run['shots'] == K]
+        if np.mean(np.array(ps) < alpha) >= 0.5:
+            return f'$10^{{{int(np.log10(K))}}}$'
+    return f'$>10^{{{int(np.log10(shots[-1]))}}}$'
+
+
+def tables_mismatch(rm):
+    rows_a, rows_b = [], []
+    shots = sorted({run['shots'] for r in rm for run in r['runs']})
+    for key, t in mm_settings(rm):
+        rs = [r for r in rm if json.dumps(r['truth'], sort_keys=True) == key]
+        med = lambda f: float(np.median([f(r) for r in rs]))   # noqa: E731
+        viol = med(lambda r: r['violation'])
+        cells = [mm_label(t), sci(viol) if viol > 1e-14 else '0']
+        for m, _ in MM_MODELS:
+            cells.append(sci(med(lambda r: r['exact'][m]['residual'])))
+        for m, _ in MM_MODELS:
+            cells.append(sci(med(lambda r: r['exact'][m]['error'])))
+        for m, _ in MM_MODELS:
+            cells.append(sci(med(lambda r: r['exact'][m]['eta_B'])))
+        rows_a.append(' & '.join(cells) + '\\\\')
+        cells = [mm_label(t)]
+        for m, _ in MM_MODELS:
+            cells.append(detect_k(rs, lambda run, n, m=m: mm_p(run, m, n), shots))
+        cells.append(detect_k(rs, lambda run, n: run['null']['p'], shots))
+        for K in (10 ** 4, 10 ** 6):
+            runs = [run for r in rs for run in r['runs'] if run['shots'] == K]
+            sel = [mm_selected(run) for run in runs]
+            cells.append(sci(float(np.median([run[s]['eta_B'] for run, s in zip(runs, sel)]))))
+        names = dict(MM_MODELS)
+        last = [mm_selected(run) for r in rs for run in r['runs'] if run['shots'] == shots[-1]]
+        top = max(set(last), key=last.count)
+        cells.append(f"{names[top]} ({last.count(top)}/{len(last)})")
+        rows_b.append(' & '.join(cells) + '\\\\')
+    with open(os.path.join(RES, 'table_mismatch_exact.tex'), 'w') as f:
+        f.write('\n'.join(rows_a) + '\n')
+    with open(os.path.join(RES, 'table_mismatch_shots.tex'), 'w') as f:
+        f.write('\n'.join(rows_b) + '\n')
+
+
+def fig_mismatch(rm):
+    """Top: residual noise eta of route B against K.  Bottom: the statistic
+    that detects the mismatch (model chi^2/dof, or the SSP null test)."""
+    shots = sorted({run['shots'] for r in rm for run in r['runs']})
+    own = {'markov': 'markov', 'burst': 'markov', 'spl': 'lindblad', 'lindblad': 'lindblad'}
+    other = {'markov': 'lindblad', 'lindblad': 'markov'}
+    cols = ['#1b9e77', '#d95f02', '#7570b3', '#e7298a']
+
+    def med(rs, f, K):
+        return np.median([f(run) for r in rs for run in r['runs'] if run['shots'] == K])
+
+    def group(sel):
+        return [(t, [r for r in rm if json.dumps(r['truth'], sort_keys=True) == k])
+                for k, t in mm_settings(rm) if sel(t)]
+
+    fig, axes = plt.subplots(2, 4, figsize=(7.4, 4.2), sharex=True)
+    # cross-family: own model solid, other model dashed
+    for i, (t, rs) in enumerate(group(lambda t: t['family'] != 'corrot' and 'kind' not in t)):
+        m_own = own[t['family']]
+        for m, ls in ((m_own, '-'), (other[m_own], '--')):
+            axes[0, 0].plot(shots, [med(rs, lambda run: run[m]['eta_B'], K) for K in shots],
+                            color=cols[i], ls=ls, marker='o', ms=2.5, lw=1,
+                            label=mm_label(t) if ls == '-' else None)
+            axes[1, 0].plot(shots, [med(rs, lambda run: run[m]['chi2_dof'], K) for K in shots],
+                            color=cols[i], ls=ls, marker='o', ms=2.5, lw=1)
+    # correlated rotations: both models
+    for i, (t, rs) in enumerate(group(lambda t: t['family'] == 'corrot')):
+        for m, ls in (('lindblad', '-'), ('markov', '--')):
+            axes[0, 1].plot(shots, [med(rs, lambda run: run[m]['eta_B'], K) for K in shots],
+                            color=cols[i], ls=ls, marker='o', ms=2.5, lw=1,
+                            label=f"$\\sigma={t['sigma']}$" if ls == '-' else None)
+            axes[1, 1].plot(shots, [med(rs, lambda run: run[m]['chi2_dof'], K) for K in shots],
+                            color=cols[i], ls=ls, marker='o', ms=2.5, lw=1)
+    # non-SSP: the model of the base family; colour = strength, style = base
+    for c, kind, par in ((2, 'ad', r'\gamma'), (3, 'zz', r'\phi')):
+        sets = sorted(group(lambda t, kind=kind: t.get('kind') == kind),
+                      key=lambda x: (x[0]['strength'], x[0]['family'] != 'spl'))
+        strengths = sorted({t['strength'] for t, _ in sets})
+        for t, rs in sets:
+            col = cols[strengths.index(t['strength'])]
+            ls = '-' if t['family'] == 'spl' else '--'
+            m = own[t['family']]
+            axes[0, c].plot(shots, [med(rs, lambda run: run[m]['eta_B'], K) for K in shots],
+                            color=col, ls=ls, marker='o', ms=2.5, lw=1,
+                            label=f"${par}={t['strength']}$" if ls == '-' else None)
+            axes[0, c].axhline(np.median([r['violation'] for r in rs]), color=col, lw=0.6, ls=':')
+            axes[1, c].plot(shots, [med(rs, lambda run: run['null']['chi2'] / run['null']['dof'], K)
+                                    for K in shots], color=col, ls=ls, marker='o', ms=2.5, lw=1)
+    titles = ('other family', 'correlated rotations', 'amplitude damping', 'ZZ crosstalk')
+    for c in range(4):
+        axes[0, c].set_title(titles[c])
+        axes[0, c].set_yscale('log')
+        axes[0, c].set_ylim(2e-3, 1)
+        axes[0, c].legend(frameon=False, fontsize=5.5, loc='lower left')
+        axes[1, c].set_yscale('log')
+        axes[1, c].set_xscale('log')
+        axes[1, c].axhline(1, color='k', lw=0.5, alpha=0.4)
+        axes[1, c].set_xlabel('shots per setting $K$')
+    axes[0, 0].set_ylabel(r'$\eta$ (route B)')
+    axes[1, 0].set_ylabel(r'model $\chi^2/$dof')
+    axes[1, 2].set_ylabel(r'null test $\chi^2/$dof')
+    fig.tight_layout()
+    fig.savefig(os.path.join(FIG, 'mismatch.pdf'))
+    plt.close(fig)
+
+
 def main():
     recs, s0 = load()
     fig_step1_families(recs)
@@ -582,6 +736,10 @@ def main():
         fig_step3_n4(rs3)
         tables_step3(rs3)
     table_step3_positivity()
+    rm = load_mismatch()
+    if rm:
+        fig_mismatch(rm)
+        tables_mismatch(rm)
 
 
 if __name__ == '__main__':
