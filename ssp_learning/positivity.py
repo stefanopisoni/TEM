@@ -2,6 +2,9 @@
 and a repair step that moves a fitted MPO along those directions until it is
 completely positive.
 
+Retired for new work (README, 2026-10-20): `cp_repair` is kept for the
+results of ssp_results.pdf; the CPTP models replace it.
+
 Choi matrix.  C(E) = 2^-N sum_ab E_ab sigma_a (x) sigma_b^T, site ordered.  E
 is CP iff C(E) >= 0.  The map is linear and acts site by site, so the Choi
 matrix of an MPO is an MPO of the same bond dimension; here it is formed

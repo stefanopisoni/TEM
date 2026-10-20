@@ -19,6 +19,8 @@ sample, so an entry estimated from n shots has variance (1 - E^2) / n.
 The pairs are measured one at a time: 81 K binom(N, 2) shots in all.
 Measuring disjoint pairs in parallel would change the correlations between
 the estimates of different pairs, not the statistics of each entry.
+`sample_data_general` does the same for channels that need not be SSP and
+adds a null test of the SSP assumption from the same shots.
 """
 
 import numpy as np
@@ -59,6 +61,87 @@ def sample_data(data, n, shots, rng):
     return est, counts
 
 
+# --- channels that need not be SSP: the same protocol, with null tests --------
+# For a general channel the other qubits must be prepared in random Pauli
+# eigenstates (for an SSP channel their state does not matter).  The outcome
+# probabilities are linear in the input state, so on average the other qubits
+# are maximally mixed, and that is how the simulation takes them.  Then every
+# product o^alpha s^beta of outcomes and signs on a pair is an unbiased +-1
+# estimate of one PTM entry E[(M on alpha), (P on beta)].  alpha = beta gives the SSP data above; the
+# other nine combinations with alpha nonempty estimate entries that vanish for
+# every SSP channel (SSP implies unital): a null test of the SSP assumption
+# from the same shots.
+_S_I = np.array([1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1])
+_S_J = np.array([1, 1, 1, 1, -1, -1, -1, -1, 1, 1, 1, 1, -1, -1, -1, -1])
+_O_I = np.array([1, 1, -1, -1] * 4)
+_O_J = np.array([1, -1, 1, -1] * 4)
+_A = {'i': _O_I, 'j': _O_J, 'ij': _O_I * _O_J}
+_B = {'': np.ones(16), 'i': _S_I, 'j': _S_J, 'ij': _S_I * _S_J}
+# null combinations (alpha, beta) and the setting axes [M_i, M_j, P_i, P_j]
+# each one is pooled over (the entry does not depend on them)
+_NULL = {('i', ''): (1, 2, 3), ('i', 'j'): (1, 2), ('i', 'ij'): (1,),
+         ('j', ''): (0, 2, 3), ('j', 'i'): (0, 3), ('j', 'ij'): (0,),
+         ('ij', ''): (2, 3), ('ij', 'i'): (3,), ('ij', 'j'): (2,)}
+
+
+def sample_data_general(cores, shots, rng):
+    """`sample_data` for a channel that need not be SSP (general MPO cores),
+    from the full 16 x 16 two-qubit marginals.
+
+    Returns (estimate, counts, null) with estimate and counts as in
+    `sample_data`, and null = {'chi2', 'dof', 'p'}: the chi^2 statistic of
+    all null entries (each z = estimate / (1 / sqrt(shots behind it))), its
+    number of entries and its p-value under the SSP hypothesis.  Entries
+    that do not depend on the partner qubit (non-unitality of one qubit) are
+    pooled over all pairs."""
+    from scipy.stats import chi2 as chi2_dist
+    from ssp import marginal
+    n = len(cores)
+    m3 = np.arange(1, 4)
+    Mi, Mj = m3[:, None, None, None], m3[None, :, None, None]
+    Pi, Pj = m3[None, None, :, None], m3[None, None, None, :]
+    z = np.zeros_like(Mi)
+    sum_one = np.zeros((n, 3, 3))
+    sum_nu = np.zeros((n, 3))
+    est_two = []
+    chi2, dof = 0.0, 0
+    for i, j in pairs(n):
+        R = marginal(cores, (i, j)).reshape(4, 4, 4, 4)       # [a_i, a_j, b_i, b_j]
+        coef = {}
+        for out, (ai, aj) in (('i', (Mi, z)), ('j', (z, Mj)), ('ij', (Mi, Mj))):
+            for inn, (bi, bj) in (('', (z, z)), ('i', (Pi, z)), ('j', (z, Pj)),
+                                  ('ij', (Pi, Pj))):
+                coef[out, inn] = np.broadcast_to(R[ai, aj, bi, bj], (3, 3, 3, 3))
+        p = np.ones((3, 3, 3, 3, 16))
+        for out in ('i', 'j', 'ij'):
+            m = sum(coef[out, inn][..., None] * _B[inn] for inn in ('', 'i', 'j', 'ij'))
+            p = p + _A[out] * m
+        p = np.clip(p / 16, 0, None)
+        p = p / p.sum(axis=-1, keepdims=True)
+        c = rng.multinomial(shots, p)                          # (3, 3, 3, 3, 16)
+        stat = {key: c @ (_A[key[0]] * _B[key[1]]) for key in
+                list(_NULL) + [('i', 'i'), ('j', 'j'), ('ij', 'ij')]}
+        est_two.append(stat['ij', 'ij'] / shots)
+        sum_one[i] += stat['i', 'i'].sum(axis=(1, 3))
+        sum_one[j] += stat['j', 'j'].sum(axis=(0, 2))
+        sum_nu[i] += stat['i', ''].sum(axis=(1, 2, 3))
+        sum_nu[j] += stat['j', ''].sum(axis=(0, 2, 3))
+        for key, axes in _NULL.items():
+            if key in (('i', ''), ('j', '')):
+                continue
+            nk = shots * 3 ** len(axes)
+            mean = stat[key].sum(axis=axes) / nk
+            chi2 += nk * float(np.sum(mean ** 2))
+            dof += mean.size
+    n_nu = 27 * (n - 1) * shots
+    chi2 += n_nu * float(np.sum((sum_nu / n_nu) ** 2))
+    dof += sum_nu.size
+    n_one = 9 * (n - 1) * shots
+    est = np.concatenate([[1.0], (sum_one / n_one).ravel(), np.ravel(est_two)])
+    counts = np.concatenate([[0], np.full(9 * n, n_one), np.full(81 * len(est_two), shots)])
+    return est, counts, {'chi2': chi2, 'dof': dof, 'p': float(chi2_dist.sf(chi2, dof))}
+
+
 def total_shots(n, shots):
     return 81 * shots * len(pairs(n))
 
@@ -93,5 +176,29 @@ def selftest(seed=0):
     return np.abs(z_mean).max() < 5 and abs(np.median(ratio_var) - 1) < 0.05
 
 
+def selftest_general(seed=1):
+    """`sample_data_general`: unbiased SSP data for a non-SSP channel, and a
+    null test that passes for an SSP channel and fails for a non-SSP one."""
+    import channels
+    from ssp import local_vector
+    rng = np.random.default_rng(seed)
+    n = 4
+    E, _, _ = channels.make('spl', n, rng, eps=0.05)
+    G = channels.perturbed(E, 'zz', 0.1)
+    d = local_vector(G)
+    shots, reps = 50, 2000
+    ests = np.array([sample_data_general(G, shots, rng)[0] for _ in range(reps)])
+    _, counts, _ = sample_data_general(G, shots, rng)
+    m = counts > 0
+    zmax = np.abs((ests.mean(0) - d)[m] / np.sqrt((1 - d[m] ** 2) / counts[m] / reps)).max()
+    p_ssp = [sample_data_general(E, 1000, rng)[2]['p'] for _ in range(20)]
+    p_zz = sample_data_general(G, 10 ** 5, rng)[2]['p']
+    print(f'  non-SSP channel, SSP data: max |z| = {zmax:.2f} over {m.sum()} entries')
+    print(f'  null test p-values: SSP channel median {np.median(p_ssp):.2f}, '
+          f'ZZ-perturbed channel {p_zz:.1e}')
+    return zmax < 5 and 0.1 < np.median(p_ssp) < 0.9 and p_zz < 1e-6
+
+
 if __name__ == '__main__':
     print('OK' if selftest() else 'FAILED')
+    print('OK' if selftest_general() else 'FAILED')

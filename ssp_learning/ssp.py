@@ -369,6 +369,21 @@ def from_quimb(mpo):
 MASK_PAIRS = [(a, b) for a in range(4) for b in range(4) if SSP_MASK[a, b]]
 _ROWS = np.array([a for a, _ in MASK_PAIRS])
 _COLS = np.array([b for _, b in MASK_PAIRS])
+_ALL_ROWS, _ALL_COLS = np.divmod(np.arange(16), 4)
+
+
+def is_ssp(cores, tol=1e-13):
+    """True if no core has an entry outside the SSP mask larger than `tol`
+    times its largest entry (SVDs leave round-off there)."""
+    off = (1.0 - SSP_MASK)[None, :, :, None]
+    return all(np.abs(A * off).max() <= tol * np.abs(A).max() for A in cores)
+
+
+def ssp_projection(cores):
+    """The SSP part of a general channel: every core masked with SSP_MASK.
+    The SSP condition is a product of one condition per site, so masking the
+    cores is the orthogonal projection of the whole PTM onto SSP maps."""
+    return [A * SSP_MASK[None, :, :, None] for A in cores]
 
 
 def scale(cores, s):
@@ -403,13 +418,17 @@ def from_local(vs):
 
 
 def compress(cores, max_bond=None, tol=1e-13):
-    """Optimal (Frobenius) truncation of every bond, in the SSP local space.
+    """Optimal (Frobenius) truncation of every bond, in the SSP local space
+    (10 entries per site), or in the full 16-entry space if some core has
+    entries outside the SSP mask (non-SSP channels, used to test the SSP
+    assumption).
 
     Left-canonicalise by QR, then sweep right to left with SVDs; singular
     values below `tol` times the largest at that bond are dropped, and at most
     `max_bond` are kept.  With the defaults this only removes redundancy.
     """
-    V = to_local(cores)
+    rows, cols = (_ROWS, _COLS) if is_ssp(cores) else (_ALL_ROWS, _ALL_COLS)
+    V = [A[:, rows, cols, :] for A in cores]
     n = len(V)
     for q in range(n - 1):
         dl, d, dr = V[q].shape
@@ -427,7 +446,12 @@ def compress(cores, max_bond=None, tol=1e-13):
             k = min(k, max_bond)
         V[q] = Wt[:k].reshape(k, d, dr)
         V[q - 1] = np.einsum('ijk,kl->ijl', V[q - 1], U[:, :k] * s[:k])
-    return from_local(V)
+    out = []
+    for W in V:
+        A = np.zeros((W.shape[0], 4, 4, W.shape[2]), dtype=W.dtype)
+        A[:, rows, cols, :] = W
+        out.append(A)
+    return out
 
 
 def bond_dims(cores):
@@ -586,6 +610,17 @@ def selftest(n=5, chi=4, seed=0, verbose=True):
                                        np.abs(dense(X) @ dense(weak) - np.eye(4 ** n)).max())
     checks['distance = dense Frobenius'] = abs(
         distance(cores, other) - np.linalg.norm(E - EO)) / np.linalg.norm(E - EO)
+    # non-SSP cores (for tests of the SSP assumption): full local space
+    gen = [A + 0.05 * rng.normal(size=A.shape) * (1 - SSP_MASK)[None, :, :, None]
+           for A in cores]
+    EG = dense(gen)
+    checks['compress, non-SSP cores'] = np.abs(dense(compress(gen)) - EG).max()
+    checks['distance, non-SSP cores'] = abs(
+        distance(gen, other) - np.linalg.norm(EG - EO)) / np.linalg.norm(EG - EO)
+    checks['SSP projection'] = np.abs(
+        dense(ssp_projection(gen)) - EG * np.array(
+            [[support(a, n) == support(b, n) for b in range(4 ** n)]
+             for a in range(4 ** n)])).max()
 
     try:
         checks['quimb round trip'] = max(

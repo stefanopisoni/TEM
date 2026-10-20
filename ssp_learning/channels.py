@@ -28,6 +28,15 @@ Families.
   * `lindblad_channel`: the same with general single-qubit unital
     dissipators (Kossakowski matrix c >= 0, not only diagonal).  Both are
     instances of `lindblad_cores`, the SSP Lindblad model.
+
+Channels outside both learning models, for the tests of model mismatch:
+  * `correlated_rotation_channel`: local noise, then on every
+    nearest-neighbour pair a random rotation by a common Gaussian angle about
+    a fixed axis on each qubit (a mixture of product unitaries: SSP and CPTP,
+    but neither Pauli-Lindblad nor hidden-Markov).
+  * `perturbed`: a channel followed by amplitude damping on every qubit
+    (non-unital) or a ZZ rotation on every nearest-neighbour pair
+    (entangling): CPTP and not SSP.
 """
 
 import numpy as np
@@ -258,3 +267,106 @@ def make(family, n, rng, **kw):
         raise ValueError(family)
     c = compress(c)
     return c, p, max(A.shape[3] for A in c[:-1])
+
+
+# --- channels outside the learning models (tests of model mismatch) -----------
+_PAULIS = [np.eye(2), np.array([[0, 1], [1, 0]]), np.array([[0, -1j], [1j, 0]]),
+           np.diag([1.0, -1.0])]
+
+
+def ptm_of_unitary(U):
+    """PTM R_ab = Tr(P_a U P_b U^dag) / 2^k of a k-qubit unitary, indices in
+    base 4 with the first qubit most significant."""
+    from functools import reduce
+    from itertools import product
+    k = int(round(np.log2(U.shape[0])))
+    P = [reduce(np.kron, ps) for ps in product(_PAULIS, repeat=k)]
+    return np.array([[np.trace(Pa @ U @ Pb @ U.conj().T).real / 2 ** k for Pb in P]
+                     for Pa in P])
+
+
+def amplitude_damping(gamma):
+    """PTM of amplitude damping with decay probability gamma (non-unital)."""
+    g = np.sqrt(1 - gamma)
+    return np.array([[1, 0, 0, 0], [0, g, 0, 0], [0, 0, g, 0], [gamma, 0, 0, 1 - gamma]])
+
+
+def zz_rotation(phi):
+    """PTM (16 x 16) of exp(-i phi Z(x)Z / 2), an entangling coherent error."""
+    return ptm_of_unitary(np.diag(np.exp(-0.5j * phi * np.array([1, -1, -1, 1]))))
+
+
+def correlated_rotation(axis1, axis2, sigma, order=40):
+    """PTM (16 x 16) of the average of R_axis1(theta) (x) R_axis2(theta) over
+    a Gaussian angle theta ~ N(0, sigma^2), by Gauss-Hermite quadrature."""
+    x, w = np.polynomial.hermite_e.hermegauss(order)
+    w = w / w.sum()
+    a1, a2 = np.asarray(axis1) / np.linalg.norm(axis1), np.asarray(axis2) / np.linalg.norm(axis2)
+    out = np.zeros((16, 16))
+    for t, wk in zip(sigma * x, w):
+        R1, R2 = np.eye(4), np.eye(4)
+        R1[1:, 1:] = rotation(t * a1)
+        R2[1:, 1:] = rotation(t * a2)
+        out += wk * np.kron(R1, R2)
+    return out
+
+
+def two_site_cores(R):
+    """Two MPO cores of a 16 x 16 two-qubit PTM, by SVD."""
+    T = R.reshape(4, 4, 4, 4).transpose(0, 2, 1, 3).reshape(16, 16)   # (a1 b1), (a2 b2)
+    U, s, Vt = np.linalg.svd(T)
+    k = max(1, int((s > 1e-14 * s[0]).sum()))
+    A = (U[:, :k] * s[:k]).reshape(1, 4, 4, k)
+    B = Vt[:k].reshape(k, 4, 4, 1)
+    return A, B
+
+
+def layer_cores(n, single=None, pairs=None):
+    """MPO of one layer: `single[q]` (4 x 4) on qubit q and `pairs[q]`
+    (16 x 16) on the disjoint pairs (q, q + 1); identity elsewhere."""
+    cores = [np.eye(4)[None, :, :, None] for _ in range(n)]
+    for q, R in (single or {}).items():
+        cores[q] = R[None, :, :, None]
+    for q, R in (pairs or {}).items():
+        cores[q], cores[q + 1] = two_site_cores(R)
+    return cores
+
+
+def nearest_neighbour_layers(n, pair_ptm):
+    """E = (odd pairs) o (even pairs), with pair_ptm(q) the PTM on (q, q+1)."""
+    from ssp import compose, compress
+    even = layer_cores(n, pairs={q: pair_ptm(q) for q in range(0, n - 1, 2)})
+    odd = layer_cores(n, pairs={q: pair_ptm(q) for q in range(1, n - 1, 2)})
+    return compress(compose(odd, even))
+
+
+def random_axis(rng):
+    v = rng.normal(size=3)
+    return v / np.linalg.norm(v)
+
+
+def correlated_rotation_channel(n, rng, eps=0.05, sigma=0.2):
+    """Local unital noise (rotation o Pauli channel, `random_local`), then a
+    correlated random rotation on every nearest-neighbour pair: a common angle
+    theta ~ N(0, sigma^2) about a random axis on each qubit of the pair."""
+    from ssp import compose, compress, ssp_projection
+    axes = [(random_axis(rng), random_axis(rng)) for _ in range(n - 1)]
+    local = layer_cores(n, single={q: unital_qubit(*random_local(rng, eps)) for q in range(n)})
+    corr = nearest_neighbour_layers(n, lambda q: correlated_rotation(*axes[q], sigma))
+    # SSP by construction; the projection removes SVD round-off
+    return compress(ssp_projection(compose(corr, local))), {'axes': axes, 'sigma': sigma}
+
+
+def perturbed(cores, kind, strength):
+    """`cores` followed by amplitude damping (kind 'ad', decay probability
+    `strength`) on every qubit, or by exp(-i phi ZZ / 2) (kind 'zz',
+    phi = `strength`) on every nearest-neighbour pair."""
+    from ssp import compose, compress
+    n = len(cores)
+    if kind == 'ad':
+        P = layer_cores(n, single={q: amplitude_damping(strength) for q in range(n)})
+    elif kind == 'zz':
+        P = nearest_neighbour_layers(n, lambda q: zz_rotation(strength))
+    else:
+        raise ValueError(kind)
+    return compress(compose(P, cores))

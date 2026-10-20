@@ -8,7 +8,8 @@
 #SBATCH --error=/nfs/users/stefano.pisoni/TEM_runs/slurm-%x-%j.err
 
 # The SSP learning study on QRC: Steps 1-2 (ssp_learning/run_learning.py,
-# the default) or Step 3 (SSP_SCRIPT=run_shots.py).
+# the default), Step 3 (SSP_SCRIPT=run_shots.py) or the model-mismatch tests
+# (SSP_SCRIPT=run_mismatch.py).
 #
 # Submit from the root of a checkout of the branch to run, e.g. a separate
 # worktree, so that the shared checkout used by other jobs is not touched:
@@ -24,13 +25,14 @@
 #          ssp_learning/submit_ssp_learning.slurm
 #
 # One worker process per CPU, each single-threaded.  Results go to
-# ${SSP_RUN_DIR}/step12.json (step3.json for run_shots.py), written after
+# ${SSP_RUN_DIR}/step12.json (step3.json, mismatch.json), written after
 # every finished job; the script resumes from that file, so a resubmission
 # with the same SSP_RUN_DIR continues where the previous job stopped.  The run
 # directory is seeded with the repository's results file, if there is one, to
 # skip the jobs already done.
 # SSP_GROUPS (space separated), empty = all: main n5 scaling generator for
-# run_learning.py; lindblad markov for run_shots.py.
+# run_learning.py; lindblad markov for run_shots.py; cross corrot nonssp for
+# run_mismatch.py.
 # Memory: the dense Choi matrices of the main/n5 groups need ~1.5 GB per
 # worker at N = 5; the generator group needs well under 1 GB per worker.
 
@@ -43,6 +45,7 @@ readonly SCRIPT="${SSP_SCRIPT:-run_learning.py}"
 case "${SCRIPT}" in
     run_learning.py) readonly RESULT=step12.json ;;
     run_shots.py)    readonly RESULT=step3.json ;;
+    run_mismatch.py) readonly RESULT=mismatch.json ;;
     *) echo "unknown SSP_SCRIPT=${SCRIPT}" >&2; exit 1 ;;
 esac
 
