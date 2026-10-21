@@ -1,0 +1,668 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue!50!black]{hyperref}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+
+\definecolor{accent}{HTML}{1F4E79}
+\titleformat{\section}{\large\bfseries\color{accent}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.6em}{}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\color{accent} SSP noise for TEM: protocol and assessment}
+\fancyhead[R]{\small\color{accent} 21 October 2026}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+
+\newcommand{\Tr}{\operatorname{Tr}}
+\newcommand{\Id}{I}
+\newcommand{\TODO}[1]{{\color{red}[#1]}}
+\makeatletter\newcommand{\tabinput}[1]{\@@input #1 }\makeatother
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\color{accent} Learning SSP noise as a CPTP MPO\\[3pt]
+for tensor-network error mitigation}\\[6pt]
+{\large The protocol, and what to expect from it}\\[4pt]
+{\small TEM project, code in \texttt{ssp\_learning/} and \texttt{tem/}
+\quad$\cdot$\quad 21 October 2026}
+\end{center}
+\vspace{2pt}\hrule\vspace{10pt}
+
+\section*{Summary}
+
+The goal is to learn the noise channel $\Lambda$ that follows every layer of
+a circuit as a CPTP matrix product operator (MPO) from two-qubit data,
+assuming support-sector-preserving (SSP) noise, to invert it as an MPO, and
+to use the inverse in tensor-network error mitigation (TEM). This report
+sets out a complete protocol for this and assesses it. The protocol has four
+steps, all implemented and tested end to end
+(Fig.~\ref{fig:protocol}): measure the two-qubit data, fit a CPTP model of
+SSP noise, invert it in closed form, and run TEM with the inverse.
+
+\begin{itemize}
+\item \textbf{It is doable.} For SSP noise inside the model family, exact
+two-qubit data give the channel and its inverse to round-off, and TEM with
+the learned inverse equals TEM with the true inverse to $10^{-9}$, from
+$n=8$ to the 100-qubit circuit of the TEM paper's Fig.~4.
+\item \textbf{Shots.} The SSP Lindblad model needs only nearest-neighbour
+pairs: $2\times81\times K$ shots per layer on a chain, whatever $N$. The
+residual noise falls as $K^{-1/2}$, $\eta\approx13/\sqrt K$ at $N=10$ for
+noise at the level of the paper's Fig.~3, and the error per learned quantity does not
+depend on $N$. Weak noise needs more shots: about 100 times more for the
+paper's Fig.~4 noise level.
+\item \textbf{TEM.} TEM with the learned inverse leaves a fraction of the
+noise-induced bias of about $\eta$ or less: 0.1--4\% at $K=10^6$ for 20
+layers at $n=8$, and 0.06--0.4\% for the 100-qubit circuit at depths 5 and
+10. With $K\le10^4$ single values can come out worse than unmitigated. A
+bootstrap estimates $\eta$ from the data to within $\pm11\%$, so an
+experiment knows in advance what to expect.
+\item \textbf{Scale.} A fit at $N=100$ takes 6--52\,min on one core; the
+inverse is exact at bond dimension 4.
+\item \textbf{Limits.} The protocol fails, and the data say so, when the
+noise is outside the model family ($\chi^2$) or not SSP (null test).
+Non-Pauli noise makes TEM's networks grow in Clifford circuits (bond
+dimension 164 at depth 10 against 1 for Pauli noise, $n=20$), and at the
+paper's Fig.~3 size TEM's truncation error exceeds the learning error from
+$K=10^6$ on.
+Untested: state-preparation and measurement errors, noise of gate layers,
+drift (Table~\ref{tab:limits}).
+\end{itemize}
+
+%=====================================================================
+\section{The task}
+\label{sec:task}
+
+TEM mitigates a circuit of $L$ layers, each a unitary block $\mathcal V_l$
+followed by a noise channel, by applying the inverse noise $\Lambda^{-1}$ in
+classical post-processing through the map
+$M_l=\mathcal V_lM_{l-1}\mathcal V_l^{-1}\Lambda^{-1}$ \cite{tem}. It needs
+$\Lambda^{-1}$ as a matrix product operator (MPO). Here the noise is the same
+channel $\Lambda$ after every layer, and it is \emph{support-sector
+preserving} (SSP): its Pauli transfer matrix (PTM) connects only Pauli
+strings with the same support. SSP channels include every Pauli channel,
+single-qubit coherent errors and unital dissipation about any axis, and
+correlated noise among these; they exclude non-unital noise such as amplitude
+damping and entangling coherent errors such as ZZ crosstalk.
+
+The task is to obtain $\Lambda$ as a completely positive and trace
+preserving (CPTP) MPO from data an experiment can collect, the two-qubit
+marginals, and then $\Lambda^{-1}$ as an MPO. The two-qubit data of an
+$N$-qubit SSP channel are the PTM blocks on Pauli strings of weight one and
+two, $1+9N+81P$ numbers for $P$ measured pairs, out of $10^N$ parameters of
+the full channel.
+
+\paragraph{Why a model is needed.} A generic SSP MPO of bond dimension
+$\chi\ge2$ is \emph{not} determined by its two-qubit data: exactly
+$9(\chi-1)^2(N-2)$ directions in parameter space change the high-weight
+blocks of the channel and leave every two-qubit block unchanged
+\cite{status,results}. Fitting a generic MPO reproduces the data and returns
+a wrong channel (errors from $0.4\%$ to $1800\%$ of the noise), and imposing
+complete positivity afterwards reduces the error but does not remove it and
+works only up to $N=5$ \cite{results}. Learning the full channel from
+two-qubit data therefore requires a model: a family of CPTP channels whose
+parameters the two-qubit data determine. The model then supplies every block
+of the channel, including the high-weight blocks no experiment measured.
+
+%=====================================================================
+\section{The protocol}
+\label{sec:protocol}
+
+\begin{figure}[!htb]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw=accent, rounded corners=2pt, align=left, font=\small,
+              inner sep=5pt, text width=3.15cm, minimum height=2.3cm},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, accent}]
+\node[box] (m) {\textbf{1. Measure}\\ pair data $\hat m$,\\ $K$ shots per\\ setting,
+  $81K\times$(rounds)};
+\node[box, right=0.45cm of m] (l) {\textbf{2. Learn}\\ CPTP model,\\ weighted least\\
+  squares; $\chi^2$ check};
+\node[box, right=0.45cm of l] (i) {\textbf{3. Invert}\\ $\hat\Lambda^{-1}$ as an MPO\\
+  (closed form or\\ Newton--Schulz)};
+\node[box, right=0.45cm of i] (t) {\textbf{4. TEM}\\ $\hat\Lambda^{-1}$ on every\\ layer;
+  adjoint on\\ the observable side};
+\draw[arr] (m) -- (l); \draw[arr] (l) -- (i); \draw[arr] (i) -- (t);
+\node[below=0.15cm of l, font=\footnotesize, text=accent] {$\hat\Lambda$: CPTP MPO, every block};
+\end{tikzpicture}
+\caption{The four steps. Steps 1--3 are \texttt{pipeline.measure},
+\texttt{pipeline.learn} and \texttt{pipeline.invert} in
+\texttt{ssp\_learning/}; step 4 is \texttt{tem.channels.MPOChannel} in the
+TEM library.}
+\label{fig:protocol}
+\end{figure}
+
+\subsection{Step 1: measuring the two-qubit data}
+
+For every measured pair $(i,j)$ and every setting
+$(P_i,P_j,M_i,M_j)\in\{X,Y,Z\}^4$ (81 settings), $K$ shots: prepare qubits
+$i,j$ in eigenstates of $P_i,P_j$ with random signs $s_i,s_j=\pm1$, apply the
+noise layer, measure $M_i,M_j$ with outcomes $o_i,o_j$. For an SSP channel
+the products $u=s_io_i$, $v=s_jo_j$ follow
+$p(u,v)=\frac14(1+u\,\Lambda^{(i)}_{M_iP_i}+v\,\Lambda^{(j)}_{M_jP_j}
++uv\,\Lambda^{(ij)}_{M_iM_j,P_iP_j})$, whatever the state of the other
+qubits; the means of $uv$, $u$ and $v$ estimate the two-qubit and one-qubit
+PTM entries, each with variance $(1-\Lambda^2)/n$ for $n$ shots. The same
+shots also estimate the entries that vanish for every SSP channel, which
+gives a free test of the SSP assumption \cite{results}.
+
+\paragraph{Which pairs.} For the SSP Lindblad model below, the block of two
+non-adjacent qubits is the product of their one-qubit blocks, so only
+nearest-neighbour pairs carry information. On a chain they are measured in
+two rounds of disjoint pairs, so a characterisation costs
+$2\times81\times K$ shots \emph{whatever $N$}. The hidden-Markov model needs
+every pair.
+
+\subsection{Step 2: learning a CPTP model}
+
+Two models, each CPTP for every parameter value and each an MPO by
+construction:
+\begin{itemize}
+\item \textbf{SSP Lindblad model} (\texttt{lindblad\_ansatz.py}):
+\[
+\hat\Lambda=\bigotimes_q\big[R(h_q)\,e^{\mathcal D_{c_q}}\big]\circ
+\exp\Big(\sum_{q}\sum_{P\in\{X,Y,Z\}^2}\lambda_{q,P}\mathcal D_P^{(q,q+1)}\Big):
+\]
+a coherent rotation and a unital dissipator (Kossakowski matrix
+$c_q\succeq0$, any axes) on every qubit, and a rate $\lambda\ge0$ for each of
+the nine correlated Pauli dissipators on every nearest-neighbour pair.
+$9N+9(N-1)$ parameters, MPO bond dimension 4, and an exact inverse of bond
+dimension 4 in closed form. It contains the sparse Pauli--Lindblad noise of
+the TEM paper and adds the coherent and non-Pauli parts that survive without
+twirling.
+\item \textbf{Hidden-Markov model} (\texttt{markov\_ansatz.py}): a classical
+hidden chain of $\chi$ states selects a local unital channel on every qubit;
+$(\chi-1)+(N-1)\chi(\chi-1)+6N\chi$ parameters, bond dimension $\chi$. It
+describes noise driven by a fluctuating classical environment, with
+correlations at any distance.
+\end{itemize}
+The two-qubit data determine all parameters of both models \cite{results}.
+The fit is weighted least squares with weights $1/\sigma$ per entry, first
+from the data, then from the fitted model. Where the data push the estimate
+outside the CPTP set, the fit continues with the constraints as bounds
+(eigenvalues of $c_q$ and rates $\ge0$). The returned channel is CPTP whatever
+the data. A correct model leaves $\chi^2$ per degree of freedom near 1; a
+value well above 1 says the model does not describe the noise.
+
+For the Lindblad model each data block depends only on the parameters of
+nearby qubits and edges. The fit uses this sparsity: a Jacobian costs 45
+evaluations of the model at any $N$, and an $N=100$ fit takes minutes on one
+core.
+
+\subsection{Step 3: the inverse}
+
+For the Lindblad model,
+$\hat\Lambda^{-1}=\exp(-\sum\lambda\mathcal D)\circ
+\bigotimes_q[e^{-\mathcal D_{c_q}}R(h_q)^T]$, an exact MPO of bond dimension
+4. For the hidden-Markov model, Newton--Schulz iteration
+$X\leftarrow X(2\Id-\hat\Lambda X)$ on MPOs, with a modest bond dimension for
+weak noise. Neither inverse is completely positive, as no inverse of noise
+is; TEM applies it in post-processing, where that is allowed.
+
+\subsection{Step 4: TEM with the learned inverse}
+
+\texttt{tem.channels.MPOChannel(forward, inverse)} carries the learned channel
+and its inverse into the TEM library, and every layer of the circuit carries
+it. One point needed changing in the library. The observable-side routes
+apply $(\Lambda^{-1})^\dagger$, which in the Pauli basis is the transpose of
+the PTM. For the Pauli channels used so far the PTM is diagonal and the
+transpose changes nothing; for SSP noise with coherent or non-Pauli parts it
+does. With the untransposed inverse the mitigated value of a test circuit is
+off by $0.16$; with the transpose all three TEM routes (state side, observable
+side, standalone map) agree with dense linear algebra to $10^{-14}$
+(\texttt{tem/tests/test\_mpo\_channel.py}).
+
+%=====================================================================
+\section{What the protocol achieves}
+\label{sec:results}
+
+\subsection{Exact data}
+
+With exact two-qubit data both models recover the channel to round-off: the
+SSP Lindblad model in all 96 test channels at $N=4$--$10$ (channel error
+$e=\|\hat\Lambda-\Lambda\|_F/\|\Lambda-\Id\|_F\le5\times10^{-13}$), the
+hidden-Markov model in 40 of 44 channels at $N=4$ and in all channels up to
+$N=10$ \cite{results}. The residual noise left by the learned inverse,
+$\eta=\|\hat\Lambda^{-1}\Lambda-\Id\|_F/\|\Lambda-\Id\|_F$, is then at the
+same level.
+
+\subsection{Shot cost, and learning at $N=100$}
+\label{sec:shots}
+
+Device-like SSP Lindblad noise (\texttt{channels.device\_channel}): the
+rates of Appendix~O of the TEM paper for its Fig.~3 experiment (about
+$10^{-3}$ per single-qubit Pauli and $4\times10^{-4}$ per two-qubit Pauli),
+dephasing about randomly tilted axes, and coherent rotations of about
+$5\times10^{-3}$\,rad, so that the channel has coherent and non-Pauli parts. Two channels per $N$, two data sets per $K$,
+nearest-neighbour data in two rounds (Table~\ref{tab:learning},
+Fig.~\ref{fig:learning}).
+
+\begin{table}[!htb]
+\centering\small
+\caption{Learning the SSP Lindblad model from nearest-neighbour data,
+device-like noise, medians over two channels and two data sets. $e$: channel
+error; $\eta$: residual noise of the learned inverse; fit time on one core.}
+\label{tab:learning}
+\begin{tabular}{rrrrrrrr}
+\toprule
+$N$ & parameters & $K$ & total shots & $e$ & $\eta$ & $\chi^2$/dof & fit (s)\\
+\midrule
+\tabinput{results/table_protocol_learning.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/protocol_learning.pdf}
+\caption{Left: residual noise against the total number of shots of one
+characterisation; the dotted line is $\propto K^{-1/2}$. Right: time of the
+fit on one core.}
+\label{fig:learning}
+\end{figure}
+
+\begin{itemize}
+\item \textbf{The model fits to within shot noise.} $\chi^2$ per degree of
+freedom lies between 0.96 and 1.02 at every $N$ and $K$, as it should for
+noise inside the model family.
+\item \textbf{The error falls as $K^{-1/2}$} at every $N$. For noise at the
+level of the TEM paper (scale 1), $\eta\approx 13/\sqrt K$ at $N=10$:
+$\eta=0.13$, $0.045$, $0.015$, $0.0044$ for $K=10^4,\dots,10^7$.
+\item \textbf{The error per learned quantity does not depend on $N$.} Each
+parameter is fixed by the data of its own pair, with the same shots at every
+$N$. At $K=10^5$ the learned one- and two-qubit blocks deviate from the true
+ones by $6.5\%$, $5.9\%$ and $5.9\%$ of the noise at $N=10$, $20$, $50$. The
+fall of $e$ and $\eta$ with $N$ in Table~\ref{tab:learning} reflects their
+normalisation by the whole-channel distance $\|\Lambda-\Id\|_F$; they compare
+data sets at fixed $N$.
+\item \textbf{Stronger noise needs fewer shots for the same relative error.}
+At five times the noise, $\eta$ is about three times smaller at equal $K$
+(Section~\ref{sec:tem}). A diagonal PTM entry $\Lambda=1-\varepsilon$ has
+shot variance $(1-\Lambda^2)/K\approx2\varepsilon/K$, so its relative error
+scales as $(\varepsilon K)^{-1/2}$; an off-diagonal entry (coherent and
+non-Pauli parts) has variance $\approx1/K$ whatever the noise, so its relative
+error scales as $\varepsilon^{-1}K^{-1/2}$. The observed factor lies between
+$\sqrt5$ and $5$.
+\item \textbf{The fit is fast.} 14--40\,s at $N\le20$, 1--5\,min at $N=50$
+and 6--26\,min at $N=100$, on one core. It is slowest at small $K$, where
+more rates sit on the CPTP bounds and the bounded fit takes over.
+\end{itemize}
+
+\subsection{TEM with the learned inverse}
+\label{sec:tem}
+
+The circuit of Fig.~3 of the TEM paper (TFIM Trotter steps, $h=1$,
+$J=0.5236$, $\delta t=0.5$) at $n=8$, five steps of four noise-bearing
+layers each, i.e.\ 20 layers, with the same SSP channel after every layer.
+At $n=8$ the tensor networks at bond dimension 256 are exact, so every
+difference comes from the learned noise. Four true noises, two channels each:
+device-like SSP Lindblad noise at scale 1 and 5, learned with the Lindblad
+model from nearest-neighbour pairs ($162K$ shots), and hidden-Markov noise
+($\chi=2$, $\varepsilon=0.003$ and $0.015$), learned with the hidden-Markov
+model from all 28 pairs in seven rounds ($567K$ shots). Three data sets per
+$K$. The noisy values always come from the true channel; TEM uses the learned
+inverse on the observable side. The figure of merit is the \emph{remaining
+fraction of the bias},
+$\sum_{\rm steps}|\mathrm{TEM}-\mathrm{ideal}|/\sum_{\rm steps}|\mathrm{noisy}-\mathrm{ideal}|$,
+for four observables: $Z^{\otimes8}$, mean $Z$, mean nearest-neighbour $ZZ$,
+mean $X$. Without mitigation the largest bias over the five steps is 0.36 to
+0.86 for $Z^{\otimes 8}$ and 0.02 to 0.12 for $\langle X\rangle$.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/protocol_tem.pdf}
+\caption{TEM at $n=8$, 20 layers: remaining fraction of the noise-induced
+bias against the shots per setting used to learn the noise (medians over two
+channels and three data sets), and the residual noise $\eta$ of the learned
+inverse (dashed).}
+\label{fig:tem}
+\end{figure}
+
+\begin{table}[!htb]
+\centering\small
+\caption{TEM at $n=8$ with the learned inverse: residual noise $\eta$ and
+remaining fraction of the bias of each observable over Trotter steps 1--5.
+$K=\infty$: exact two-qubit data.}
+\label{tab:tem}
+\begin{tabular}{llrrrrr}
+\toprule
+true noise & $K$ & $\eta$ & $Z^{\otimes8}$ & $\langle Z\rangle$ & $\langle ZZ\rangle$ & $\langle X\rangle$\\
+\midrule
+\tabinput{results/table_protocol_tem.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+\item \textbf{Exact data reproduce TEM with the true inverse}: the remaining
+fraction is $10^{-12}$--$10^{-10}$, and $10^{-7}$ for the weakest
+hidden-Markov noise, where the Newton--Schulz inverse and the fit tolerance
+set the level.
+\item \textbf{With shots, the remaining fraction falls as $K^{-1/2}$} and
+stays at or below $\eta$ for every observable (Fig.~\ref{fig:tem}); $\eta$ is
+therefore a useful estimate of the fraction of the bias TEM leaves.
+$K=10^6$ leaves 0.1--1.5\% of the bias of every observable for the
+Lindblad truths and 0.1--4\% for the hidden-Markov truths.
+\item \textbf{Too few shots can make single values worse.} Of the 111--114
+(step, observable) pairs per truth and $K$ with a bias above $10^{-3}$, TEM is
+further from the ideal value than the noisy value in 4--9 cases at $K=10^3$
+(by up to 4.8 times the bias) and in 1--4 cases at $K=10^4$ (up to 1.9
+times); from $K=10^5$ on, never. These are values with a small bias; summed
+over the steps, TEM removes at least 60\% of the bias at $K=10^3$.
+\end{itemize}
+
+\subsection{Knowing $\eta$ without knowing the noise}
+
+An experiment does not know the true channel, so $\eta$ has to be estimated
+from the data. A parametric bootstrap does this
+(\texttt{bootstrap\_eta} in \texttt{pipeline.py}): it draws new data sets from the learned channel $\hat\Lambda$
+with the same shots, refits and inverts each, and returns the median of
+\[
+\eta_{\rm boot}=\|\hat\Lambda_b^{-1}\hat\Lambda-\Id\|_F\,/\,\|\hat\Lambda-\Id\|_F
+\]
+over the refits $\hat\Lambda_b$. For
+device-like noise at $N=10$ (two channels at scale 1 and 5, $K=10^4$--$10^6$,
+six refits) the estimate is within $-9\%$ and $+11\%$ of the true $\eta$ in
+all twelve cases (Table~\ref{tab:boot}). Together with the previous section,
+this tells an experiment, before running TEM, what fraction of the bias to
+expect and whether $K$ is large enough.
+
+\begin{table}[!htb]
+\centering\small
+\caption{True residual noise $\eta$ and its bootstrap estimate,
+device-like noise at $N=10$ (\texttt{check\_bootstrap.py},
+\texttt{results/bootstrap.txt}).}
+\label{tab:boot}
+\begin{tabular}{llrrr}
+\toprule
+scale & channel & $K=10^4$ & $K=10^5$ & $K=10^6$\\
+\midrule
+1 & 1 & 0.139 / 0.133 & 0.0570 / 0.0541 & 0.0173 / 0.0158\\
+1 & 2 & 0.139 / 0.126 & 0.0482 / 0.0448 & 0.0142 / 0.0155\\
+5 & 1 & 0.0478 / 0.0501 & 0.0157 / 0.0155 & 0.00520 / 0.00495\\
+5 & 2 & 0.0428 / 0.0475 & 0.0145 / 0.0148 & 0.00457 / 0.00500\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The two circuits of the TEM paper}
+\label{sec:paper}
+
+\paragraph{Fig.~3: TFIM at $n=10$.} The same circuit at the paper's size,
+device-like noise (scale 1), bond dimension 400, which truncates the TEM
+map. TEM with the learned inverse is compared with TEM with the true inverse
+at the same truncation (Fig.~\ref{fig:fig3}, Table~\ref{tab:fig3}). The
+noisy value of $Z^{\otimes10}$ at step 3 is $0.343$; TEM brings it to
+$0.837$ (ideal $0.836$) with the true inverse and with the inverse learned
+from $K\ge10^6$.
+
+At this size the truncation of the TEM map limits the result. With
+the true inverse, TEM leaves 0.6--13\% of the bias. Two representations of
+the same inverse, the true one and the one learned from exact data (equal to
+$10^{-10}$), give TEM values that differ by up to $9\times10^{-3}$, because
+the truncation depends on the representation. The learned inverses from
+$K\ge10^6$ ($\eta\le0.015$) differ from TEM with the true inverse by the same
+amount. Only at $K\le10^5$ does $\langle X\rangle$, the observable with the
+smallest bias, show a remaining fraction above the truncation floor.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/protocol_fig3.pdf}
+\caption{The Fig.~3 circuit at $n=10$, bond dimension 400: ideal, noisy,
+and TEM with the true and the learned inverse.}
+\label{fig:fig3}
+\end{figure}
+
+\begin{table}[!htb]
+\centering\small
+\caption{Fig.~3 circuit at $n=10$: remaining fraction of the bias over
+steps 1--5, and the largest difference between TEM with the learned and with
+the true inverse over all steps and observables.}
+\label{tab:fig3}
+\begin{tabular}{lrrrrrr}
+\toprule
+inverse & $\eta$ & $Z^{\otimes10}$ & $\langle Z\rangle$ & $\langle ZZ\rangle$ & $\langle X\rangle$ & max $|\Delta|$\\
+\midrule
+\tabinput{results/table_protocol_fig3.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Fig.~4: 100-qubit Clifford brickwork.} The paper's second
+circuit on $N=100$ qubits, with the observable
+$O_L=U_LZ^{\otimes N}U_L^\dagger$, whose ideal value is 1. The noise is
+device-like SSP Lindblad noise at the rates of the paper's Fig.~4
+experiment, about 15 times weaker than above, with coherent rotations of
+$3\times10^{-4}$\,rad; it is learned with the Lindblad model from
+nearest-neighbour data. Depths 5 and 10 at bond dimension 512, which is exact
+here (Table~\ref{tab:fig4}; one data set per $K$).
+
+\begin{table}[!htb]
+\centering\small
+\caption{Fig.~4 circuit at $N=100$: the value of $O_L$ (ideal 1), the
+remaining fraction of the bias $|\mathrm{TEM}-1|/|\mathrm{noisy}-1|$, and the
+bond dimension of $B=M^\dagger(O_L)$.}
+\label{tab:fig4}
+\begin{tabular}{rlrrrr}
+\toprule
+depth & & $\eta$ & value & remaining & bond\\
+\midrule
+\tabinput{results/table_protocol_fig4.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+\item \textbf{The protocol works at $N=100$.} From noisy values of 0.797
+and 0.634, TEM with the inverse learned from exact data returns 1 to
+$10^{-9}$, and TEM with inverses learned from $K=10^6$--$10^8$ leaves
+0.06--0.4\% of the bias at both depths.
+\item \textbf{For this observable the remaining fraction is 5 to 90 times
+smaller than $\eta$.} It does not decrease steadily with $K$ beyond $10^6$;
+with one data set per $K$ its value fluctuates at the $10^{-3}$ level.
+\item \textbf{Weak noise is expensive to learn.} At $K=10^7$, $\eta=0.021$,
+against $0.002$ for the noise of Section~\ref{sec:shots} at the same $N$:
+ten times larger for noise twelve times weaker
+($\|\Lambda-\Id\|_F/\|\Id\|_F=0.044$ against $0.53$), the
+$\varepsilon^{-1}K^{-1/2}$ scaling of the off-diagonal entries. The fits
+also take longer: 4--21\,min for $K\ge10^6$ and 47--52\,min at $K=10^5$,
+where many rates sit on the CPTP bounds.
+\item \textbf{TEM's networks grow.} $B$ reaches bond dimension 23 at depth 5
+and 303 at depth 10; a TEM evaluation takes 10\,s and 5--10\,min on one
+core, and a 100-qubit depth-10 run needs more than 8\,GB of memory.
+\end{itemize}
+
+\paragraph{Non-Pauli noise and TEM's cost in Clifford circuits.} Pauli
+noise maps a Pauli string to a multiple of itself, so in a Clifford circuit
+$B=M^\dagger(O_L)$ stays a single Pauli string, of bond dimension 1, at any
+depth; this is what makes the paper's 100-qubit experiment cheap. SSP noise
+with coherent or non-Pauli parts maps a Pauli string to a combination of
+strings with the same support, and the Clifford layers spread these
+combinations. Table~\ref{tab:bond} shows the effect at $n=20$ for the noise
+of the Fig.~4 experiment and for its Pauli twirl (the diagonal of its PTM),
+at bond dimension 512. With SSP noise the bond of $B$ grows from 18 at depth
+5 to 164 at depth 10 and exceeds 512 at depth 15, where the truncation
+leaves an error of $1.9\times10^{-3}$ (2\% of the bias); at depth 20 the
+error is $2.7\times10^{-2}$ (18\% of the bias) and the run takes over an
+hour. With the twirled noise $B$ keeps bond dimension 1 and TEM is exact at
+every depth in seconds. The growth comes from the non-Pauli part of the
+inverse noise in the TEM map, so an accurately learned inverse grows the
+same way as the true one (bond 297--326 against 303 at depth 10 in
+Table~\ref{tab:fig4}). Deep Clifford circuits with non-Pauli SSP noise are
+therefore limited by TEM's bond dimension. Where the experiment allows Pauli
+twirling, the noise becomes a Pauli channel, which the Lindblad model learns
+as a special case, and the growth disappears.
+
+\begin{table}[!htb]
+\centering\small
+\caption{The Fig.~4 circuit at $n=20$, bond dimension 512, TEM with the true
+noise: SSP noise of the Fig.~4 experiment and its Pauli twirl. Value of
+$O_L$ (ideal 1), bond dimension of $B$, time of one TEM evaluation on one
+core.}
+\label{tab:bond}
+\begin{tabular}{rlrrrrr}
+\toprule
+depth & noise & noisy & TEM & $|\mathrm{TEM}-1|$ & bond & time (s)\\
+\midrule
+\tabinput{results/table_protocol_bond.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Assessment}
+\label{sec:assessment}
+
+\subsection{Is it doable?}
+
+Yes, under three assumptions:
+\begin{enumerate}[label=(A\arabic*)]
+\item the noise of a layer is SSP;
+\item it belongs to the model family, the SSP Lindblad model or the
+hidden-Markov model;
+\item the same channel follows every layer, independent of the state and
+of time.
+\end{enumerate}
+Under these assumptions every step of the protocol is implemented and tested
+end to end. The learned channel is CPTP by construction, its inverse is an
+exact MPO (bond dimension 4 for the Lindblad model), and TEM with the learned
+inverse converges to TEM with the true inverse as $K$ grows, with a
+remaining bias of about $\eta$ or less. The same shots test (A1), through
+the SSP null test, and (A2), through $\chi^2$. Nothing in the protocol tests
+(A3).
+
+\subsection{What it costs}
+
+\begin{description}[leftmargin=1.2em,itemsep=3pt]
+\item[Shots.] $81K$ shots per round of disjoint pairs. The Lindblad model
+needs the edges of the coupling graph, measured in as many rounds as the
+graph needs colours for its edges: 2 on a chain, 3 on heavy-hex and 4 on a
+square lattice, whatever $N$. The hidden-Markov model needs all pairs, about
+$N$ rounds. For noise at the level of the paper's Fig.~3,
+$\eta\approx13/\sqrt K$ at $N=10$: $\eta=1\%$ needs $K\approx2\times10^6$,
+i.e.\ $3\times10^8$ shots per distinct layer on a chain, and the same $K$
+gives $\eta\approx0.005$ at $N=100$. Weaker noise needs more (Section~\ref{sec:shots}).
+\item[Classical.] A fit at $N=100$ takes 6--26\,min on one core for
+noise at the level of the paper's Fig.~3, and up to 52\,min for the weaker
+noise of its Fig.~4; the
+inverse is free for the Lindblad model; TEM runs as with Pauli noise, with
+bond-dimension-4 MPOs in place of bond-dimension-1 ones. In Clifford
+circuits non-Pauli noise makes the TEM networks grow (Section~\ref{sec:paper}).
+\end{description}
+
+\subsection{Limitations and when to expect failure}
+
+Table~\ref{tab:limits} lists where the protocol fails or degrades. Four
+cases matter most. Too few shots, or weak noise, leave a residual noise that
+the bootstrap reports before TEM is run. Noise outside the model family or
+outside the SSP class leaves a residual of a few per cent that more shots
+do not remove; the same data flag it through $\chi^2$ and the null test.
+Non-Pauli noise in deep Clifford circuits makes TEM itself expensive,
+whatever the quality of the learned channel. State-preparation and
+measurement errors, the noise of gate layers and drift are outside what has
+been tested.
+
+\begin{table}[!htb]
+\centering\small
+\renewcommand{\arraystretch}{1.15}
+\caption{Where the protocol fails or degrades, how it shows, and what to do.}
+\label{tab:limits}
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{5.0cm}>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}p{3.5cm}}
+\toprule
+situation & what happens & how it shows & what to do\\
+\midrule
+too few shots & $\eta\gtrsim0.1$; single mitigated values can be worse than
+unmitigated (up to $5\times$ at $K=10^3$) & bootstrap $\eta$ & more shots;
+$K\approx(c/\eta)^2$\\
+weak noise & relative error $\propto(\varepsilon K)^{-1/2}$ to
+$\varepsilon^{-1}K^{-1/2}$; more shots and longer fits & bootstrap $\eta$ &
+amplify the noise by repeating the layer (Sec.~\ref{sec:next})\\
+SSP noise outside the model & residual noise of 1--11\% that more shots do
+not remove & $\chi^2/\mathrm{dof}\gg1$ at $10^4$--$10^6$ shots & the other
+model; the one with smaller $\chi^2$\\
+non-SSP noise (amplitude damping, ZZ crosstalk) & the model learns the SSP
+part; $\eta\approx2\times$ the non-SSP part & null test at $10^3$--$10^5$
+shots & twirl into SSP form; or a non-SSP model (open)\\
+hidden-Markov model & needs all pairs ($\approx N$ rounds); tested up to
+$N=10$; with exact data misses 4 of 44 channels at $N=4$ & $\chi^2$ & more
+starts; scaling is open\\
+Clifford circuits with non-Pauli noise & TEM's networks grow with depth:
+bond 164 at depth 10, above 512 at depth 15 ($n=20$); 18\% of the bias left
+at depth 20 & bond of $B$ & Pauli twirling, if allowed; larger bond\\
+truncated TEM ($n=10$, bond 400) & truncation error exceeds the learning error
+for $K\ge10^6$ & TEM(true) vs TEM(learned) & larger bond\\
+SPAM errors & bias the measured entries; not modelled here & -- & learn from
+repeated layers (Sec.~\ref{sec:next})\\
+noise of gate layers & tested only for the noise after a layer, as learned
+for an idle layer & -- & open (Sec.~\ref{sec:next})\\
+layer-dependent noise & each distinct layer has its own channel & -- & one
+characterisation per distinct layer\\
+drift, time correlations & the learned channel is a snapshot; (A3) fails &
+$\chi^2$ on fresh data & recharacterise\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Next steps}
+\label{sec:next}
+
+\begin{enumerate}
+\item \textbf{Learning from repeated layers.} For an SSP channel the PTM block
+on Pauli strings of a fixed support composes within itself, so the two-qubit
+data of $\Lambda^d$ are the $d$-th matrix powers of those of $\Lambda$. Data
+at several depths $d$ then fit the same model, amplify weak noise by $d$
+(fewer shots) and separate state-preparation and measurement errors from the
+channel, as cycle benchmarking does for Pauli noise. This is the robustness
+stage.
+\item \textbf{Noise of gate layers.} Conjugation by a two-qubit Clifford
+layer moves Pauli strings between supports, so the noise of a gate layer has
+to be learned with the layer in place; how to do so without twirling is
+open.
+\item \textbf{The hidden-Markov model at scale}: data beyond nearest
+neighbours at bounded distance, and the cost of its inverse.
+\item \textbf{TEM's truncation with non-Pauli noise}, the limiting factor at
+the paper's sizes.
+\end{enumerate}
+
+\section*{Reproduction}
+
+\begin{small}
+\begin{verbatim}
+cd ssp_learning
+python run_protocol.py tem fig3 scale   # cluster: SSP_SCRIPT=run_protocol.py
+python run_protocol.py fig4 bond        #   in submit_ssp_learning.slurm
+python check_bootstrap.py > results/bootstrap.txt
+python make_protocol_figures.py         # figures/protocol_*.pdf, tables
+pdflatex ssp_protocol.tex
+\end{verbatim}
+\end{small}
+The results reported here are in \texttt{results/protocol.json} (runs of 21
+October 2026, commits \texttt{5d55631} to \texttt{c9f283a}); TEM's
+\texttt{MPOChannel} is tested in \texttt{tem/tests/test\_mpo\_channel.py}.
+
+\begin{thebibliography}{9}
+\small
+\bibitem{tem} S.~Filippov et al., \emph{Scalable tensor-network error
+mitigation for near-term quantum computing}, arXiv:2307.11740.
+\bibitem{status} \emph{Learning support-sector-preserving noise with matrix
+product operators: introduction and status report},
+\texttt{ssp\_learning/ssp\_status.pdf}.
+\bibitem{results} \emph{Learning physical SSP noise from two-qubit
+marginals}, \texttt{ssp\_learning/ssp\_results.pdf}.
+\end{thebibliography}
+
+\end{document}

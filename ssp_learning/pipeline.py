@@ -155,6 +155,24 @@ def assess(learned, E):
     return out
 
 
+def bootstrap_eta(learned, data, rng, n_boot=8):
+    """Estimate the residual noise eta without knowing the true channel
+    (parametric bootstrap): draw data sets from the learned channel with the
+    same shots and pairs, refit and invert each, and return the median of
+    ||Lambda_b^-1 Lambda_hat - I|| / ||Lambda_hat - I||, together with the
+    individual values.  This is what an experiment can compute to decide
+    whether K is large enough."""
+    if data.exact:
+        return 0.0, []
+    vals = []
+    for _ in range(n_boot):
+        d = measure(learned.cores, data.shots, rng, pairs=data.pairs)
+        b = learn(d, learned.model, rng)
+        invert(b)
+        vals.append(residual_noise(b.inverse, learned.cores))
+    return float(np.median(vals)), vals
+
+
 def characterise(E, shots, rng, model='lindblad', pairs=None, exact=False):
     """measure + learn + invert in one call; `pairs` defaults to what the
     model needs ('nn' for the Lindblad model, 'all' otherwise)."""

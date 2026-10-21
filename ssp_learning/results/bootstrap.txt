@@ -1,0 +1,12 @@
+scale 1.0 seed 1 K=1e+04: true eta 1.389e-01  bootstrap 1.329e-01
+scale 1.0 seed 1 K=1e+05: true eta 5.698e-02  bootstrap 5.408e-02
+scale 1.0 seed 1 K=1e+06: true eta 1.728e-02  bootstrap 1.581e-02
+scale 1.0 seed 2 K=1e+04: true eta 1.386e-01  bootstrap 1.263e-01
+scale 1.0 seed 2 K=1e+05: true eta 4.820e-02  bootstrap 4.481e-02
+scale 1.0 seed 2 K=1e+06: true eta 1.419e-02  bootstrap 1.552e-02
+scale 5.0 seed 1 K=1e+04: true eta 4.777e-02  bootstrap 5.010e-02
+scale 5.0 seed 1 K=1e+05: true eta 1.573e-02  bootstrap 1.545e-02
+scale 5.0 seed 1 K=1e+06: true eta 5.196e-03  bootstrap 4.949e-03
+scale 5.0 seed 2 K=1e+04: true eta 4.284e-02  bootstrap 4.749e-02
+scale 5.0 seed 2 K=1e+05: true eta 1.445e-02  bootstrap 1.482e-02
+scale 5.0 seed 2 K=1e+06: true eta 4.567e-03  bootstrap 4.996e-03

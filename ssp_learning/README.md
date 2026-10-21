@@ -19,6 +19,7 @@ parameters. In an MPO the SSP condition is a fixed zero pattern in every core
 | `ssp_status.pdf` | Background from first principles, first-round results with unconstrained fits, proof that two-qubit data leave `9(chi-1)^2(N-2)` MPO parameters undetermined. |
 | `ssp_plan_review.pdf` | The 18 June plan compared with the implementation; why Steps 1 and 2 are the same problem; complete positivity. |
 | `ssp_results.pdf` | Steps 1 and 2 of the revised plan on physical (CPTP) noise: methods, figures, tables. |
+| `ssp_protocol.pdf` | The protocol end to end (measure, learn a CPTP model, invert, TEM), its results up to N = 100 and the paper's two circuits, and an assessment: cost, limitations, failure modes. |
 | `marginals_explained.pdf` | How the two-qubit marginals are obtained from the MPO, in the standard diagrammatic notation, with worked examples. |
 
 ## Code
@@ -32,6 +33,9 @@ parameters. In an MPO the SSP condition is a fixed zero pattern in every core
 | `markov_ansatz.py` | Hidden-Markov MPO model, CPTP for every parameter value; multi-start least-squares fit (`DataModel` base class). |
 | `lindblad_ansatz.py` | SSP Lindblad model: local rotations and unital dissipators (Kossakowski c >= 0) after correlated nearest-neighbour Pauli dissipators. CPTP for every parameter value; contains Pauli-Lindblad noise with coherent errors. Fitted in channel coordinates; if the optimum is not CPTP, refitted with the constraints as bounds. Closed-form inverse. |
 | `run_mismatch.py` | Both CPTP models on noise outside their family: cross-family, correlated rotations (SSP), amplitude damping and ZZ crosstalk (not SSP); exact and shot-noise data with the SSP null test. |
+| `pipeline.py` | The protocol: `measure` (two-qubit data, nearest-neighbour or all pairs, in parallel rounds), `learn` (two-pass weighted CPTP fit), `invert` (closed form or Newton-Schulz), `assess`, `bootstrap_eta` (residual noise estimated without the truth), `characterise`. TEM takes the result as `tem.channels.MPOChannel`. |
+| `run_protocol.py` | The protocol with TEM: the paper's Fig. 3 circuit at n = 8 and 10, its Fig. 4 circuit at n = 100, learning at N = 10 ... 100, TEM's bond growth with non-Pauli noise. |
+| `check_bootstrap.py` | Checks `bootstrap_eta` against the true residual noise (output in `results/bootstrap.txt`). |
 | `shots.py` | Step 3 measurement model: two-qubit data estimated from K shots per preparation/measurement setting, sampled exactly from the two-qubit marginals; weights for least squares; `selftest()`. |
 
 ## Running
@@ -46,12 +50,15 @@ python run_learning.py main       # only some groups: main | n5 | scaling | gene
 python run_shots.py               # Step 3 -> results/step3.json, ~23 core-h: use the cluster
 python run_mismatch.py            # model mismatch -> results/mismatch.json, ~17 core-h: cluster
 python make_figures.py            # figures/*.pdf and results/tables.tex
+python run_protocol.py            # protocol + TEM -> results/protocol.json, ~25 core-h: cluster
+python check_bootstrap.py         # bootstrap check, ~10 min
+python make_protocol_figures.py   # figures/protocol_*.pdf, results/table_protocol_*.tex
 ```
 
 Long runs go to the QRC cluster: `ssp_learning/submit_ssp_learning.slurm`
-(usage in its header; `SSP_SCRIPT=run_shots.py` runs Step 3, `SSP_GROUPS`
-selects the groups, results resume from `$SSP_RUN_DIR/step12.json` or
-`step3.json`).
+(usage in its header; `SSP_SCRIPT=run_shots.py` runs Step 3,
+`SSP_SCRIPT=run_protocol.py` the protocol, `SSP_GROUPS` selects the groups,
+results resume from the JSON file in `$SSP_RUN_DIR`).
 
 **Retired lines (2026-10-20).** The generic bond-chi MPO fitted by ALS, its
 positivity repair (`positivity.cp_repair`) and route A of Step 2

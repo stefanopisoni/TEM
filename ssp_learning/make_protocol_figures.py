@@ -28,9 +28,9 @@ def load(path=None):
         return [r for r in json.load(f) if 'error' not in r]
 
 
-def truth_label(t):
+def truth_label(t, short=False):
     if t['family'] == 'device':
-        return f"SSP Lindblad (device-like), scale {t['scale']:g}"
+        return f"{'' if short else 'SSP Lindblad, '}device-like, scale {t['scale']:g}"
     return f"hidden-Markov, $\\varepsilon={t['eps']}$"
 
 
@@ -62,7 +62,8 @@ def fig_learning(recs):
         t = [np.median([x['fit_seconds'] for r in sub for x in r['runs'] if x['shots'] == k]) for k in K]
         axes[1].plot(K, t, marker='o', ms=3, lw=1, color=N_COL.get(n), label=f'$N={n}$')
     k = np.array([1e6, 1e9])
-    axes[0].plot(k, 0.3 * np.sqrt(1e6 / k), color='#999999', lw=0.8, ls=':')
+    axes[0].plot(k, 0.3 * np.sqrt(1e6 / k), color='#999999', lw=0.8, ls=':',
+                 label=r'$\propto K^{-1/2}$')
     axes[0].set_xscale('log')
     axes[0].set_yscale('log')
     axes[0].set_xlabel('total shots (nearest-neighbour pairs, two rounds)')
@@ -126,7 +127,7 @@ def fig_tem(recs):
         ax.plot(K, eta, color='k', lw=1, ls='--', label=r'$\eta$')
         ax.set_xscale('log')
         ax.set_yscale('log')
-        ax.set_title(truth_label(t), fontsize=7)
+        ax.set_title(truth_label(t, short=True), fontsize=7)
         ax.set_xlabel('shots per setting $K$')
     axes[0].set_ylabel('remaining fraction of the bias')
     axes[0].legend(frameon=False, fontsize=6, loc='lower left')
@@ -150,7 +151,7 @@ def table_tem(recs):
                                  for r in sub]) for o in range(len(sub[0]['observables']))]
         for k in shots_of(sub[0]['runs']) + [None]:
             xs = [(r, x) for r in sub for x in r['runs'] if x['shots'] == k]
-            cells = [truth_label(t) if k == shots_of(sub[0]['runs'])[0] else '',
+            cells = [truth_label(t, short=True) if k == shots_of(sub[0]['runs'])[0] else '',
                      '$\\infty$' if k is None else f'$10^{{{int(np.log10(k))}}}$',
                      sci(np.median([x['eta'] for _, x in xs]))]
             for o in range(len(sub[0]['observables'])):
@@ -192,38 +193,69 @@ def fig_fig3(recs):
 
 
 def table_fig3(recs):
+    """Remaining fraction of the bias per observable (summed over the five
+    Trotter steps) with the true inverse and with the learned ones, and the
+    largest difference between TEM with the learned and the true inverse."""
     rs = [r for r in recs if r['group'] == 'fig3']
     if not rs:
         return
     r = rs[0]
-    rows = []
-    for s in range(r['steps']):
-        cells = [str(s + 1), f"{r['ideal'][s][0]:+.4f}", f"{r['noisy'][s][0]:+.4f}",
-                 f"{r['tem_true'][s][0]:+.4f}"]
-        for x in r['runs']:
-            if x['shots'] is not None:
-                cells.append(f"{x['tem'][s][0]:+.4f}")
-        rows.append(' & '.join(cells) + '\\\\')
+    m = len(r['observables'])
+
+    def frac(vals, o):
+        return (sum(abs(t[o] - i[o]) for t, i in zip(vals, r['ideal']))
+                / sum(abs(n[o] - i[o]) for n, i in zip(r['noisy'], r['ideal'])))
+
+    rows = ['true noise & -- & ' + ' & '.join(f'{frac(r["tem_true"], o):.3f}' for o in range(m))
+            + ' & --\\\\']
+    for x in r['runs']:
+        K = '$K=\\infty$' if x['shots'] is None else f"$K=10^{{{int(np.log10(x['shots']))}}}$"
+        dev = max(abs(a - b) for t, u in zip(x['tem'], r['tem_true']) for a, b in zip(t, u))
+        rows.append(f"learned, {K} & {sci(x['eta'])} & "
+                    + ' & '.join(f'{frac(x["tem"], o):.3f}' for o in range(m))
+                    + f' & {sci(dev)}\\\\')
     with open(os.path.join(RES, 'table_protocol_fig3.tex'), 'w') as f:
         f.write('\n'.join(rows) + '\n')
 
 
 def table_fig4(recs):
+    """Per depth: the noisy value of O_L (ideal 1), TEM with the true noise and
+    with the noise learned from K shots per setting; the remaining fraction
+    |TEM - 1| / |noisy - 1| and the bond dimension of B = M^dag(O_L)."""
     rs = [r for r in recs if r['group'] == 'fig4']
     if not rs:
         return
-    r = rs[0]
     rows = []
-    for d, depth in enumerate(r['depths']):
-        rows.append(f"{depth} & noisy & -- & {r['noisy'][d]:.5f} & -- \\\\")
-        rows.append(f"{depth} & TEM, true noise & -- & {r['tem_true'][d]:.5f} & {r['bond_true'][d]}\\\\")
-        for x in r['runs']:
+    for depth in sorted({r['depth'] for r in rs}):
+        sub = [r for r in rs if r['depth'] == depth]
+        true = [r for r in sub if r['part'] == 'true']
+        bias = abs(true[0]['noisy'] - 1) if true else None
+        if true:
+            t = true[0]
+            rows.append(f"{depth} & noisy & -- & {t['noisy']:.6f} & 1 & --\\\\")
+            rows.append(f"{depth} & TEM, true noise & -- & {t['tem_true']:.6f} & "
+                        f"{sci(abs(t['tem_true'] - 1) / bias)} & {t['bond_true']}\\\\")
+        for x in sorted((x for r in sub for x in r['runs']), key=lambda x: x['shots'] or np.inf):
             K = '\\infty' if x['shots'] is None else f"10^{{{int(np.log10(x['shots']))}}}"
-            rows.append(f"{depth} & TEM, learned, $K={K}$ & {sci(x['eta'])} & {x['tem'][d]:.5f} & "
-                        f"{x['bond'][d]}\\\\")
+            frac = sci(abs(x['tem'] - 1) / bias) if bias else '--'
+            rows.append(f"{depth} & TEM, learned, $K={K}$ & {sci(x['eta'])} & {x['tem']:.6f} & "
+                        f"{frac} & {x['bond']}\\\\")
         rows.append('\\addlinespace')
     with open(os.path.join(RES, 'table_protocol_fig4.tex'), 'w') as f:
         f.write('\n'.join(rows[:-1]) + '\n')
+
+
+def table_bond(recs):
+    """TEM's bond growth with the true noise, SSP against its Pauli twirl."""
+    rs = sorted((r for r in recs if r['group'] == 'bond'),
+                key=lambda r: (r['depth'], r['part'] != 'ssp'))
+    if not rs:
+        return
+    rows = [f"{r['depth']} & {'SSP' if r['part'] == 'ssp' else 'Pauli twirl'} & {r['noisy']:.4f} & "
+            f"{r['tem_true']:.6f} & {sci(abs(r['tem_true'] - 1))} & {r['bond_true']} & "
+            f"{r['tem_seconds']:.0f}\\\\" for r in rs]
+    with open(os.path.join(RES, 'table_protocol_bond.tex'), 'w') as f:
+        f.write('\n'.join(rows) + '\n')
 
 
 def main(path=None):
@@ -235,6 +267,7 @@ def main(path=None):
     fig_fig3(recs)
     table_fig3(recs)
     table_fig4(recs)
+    table_bond(recs)
 
 
 if __name__ == '__main__':
