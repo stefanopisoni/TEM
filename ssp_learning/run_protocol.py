@@ -170,7 +170,15 @@ def run_fig4(job):
     idn = ssp.identity_cores(n)
     rec = dict(job, noise=ssp.distance(E, idn) / ssp.frobenius(idn))
     plan = legacy_core(chi, cutoff=1e-12)
-    zero = PTM.zero_state(n)
+    def on_zero(B):
+        """<0|B|0> = Tr[B |0><0|^n]: the sum of B's coefficients on {I, Z}^n,
+        by an explicit left-to-right sweep (quimb's searched contraction
+        overruns numpy's 64-dimension limit at n = 100)."""
+        from tem.estimator import mps_to_lrp_arrays
+        acc = np.ones(1)
+        for A in mps_to_lrp_arrays(B, n):
+            acc = acc @ (A[:, :, 0] + A[:, :, 3])
+        return float(np.real(acc.reshape(-1)[0]))
 
     def back_through_noisy(B, circ):
         for L in reversed(circ.layers):
@@ -185,10 +193,10 @@ def run_fig4(job):
         c = st.brickwork(n, depth, true, true)
         circs[depth] = c
         obs[depth] = st.layer_strings(c, st.z_string(n))[0][depth - 1].as_observable().as_mps(n, PTM)
-        rec['noisy'].append(PTM.expect(back_through_noisy(obs[depth].copy(), c), zero, n).real)
+        rec['noisy'].append(on_zero(back_through_noisy(obs[depth].copy(), c)))
         B = tmap.apply_to_observable(obs[depth].copy(), c, plan)
         rec['bond_true'].append(B.max_bond())
-        rec['tem_true'].append(PTM.expect(back_through_noisy(B, c), zero, n).real)
+        rec['tem_true'].append(on_zero(back_through_noisy(B, c)))
     rec['runs'] = []
     for K in tuple(job['shots']) + (None,):
         r_rng = np.random.default_rng([job['seed'], K or 0])
@@ -202,7 +210,7 @@ def run_fig4(job):
             cl = st.brickwork(n, depth, lc, lc)
             B = tmap.apply_to_observable(obs[depth].copy(), cl, plan)
             r['bond'].append(B.max_bond())
-            r['tem'].append(PTM.expect(back_through_noisy(B, circs[depth]), zero, n).real)
+            r['tem'].append(on_zero(back_through_noisy(B, circs[depth])))
         r['tem_seconds'] = time.time() - t
         rec['runs'].append(r)
     return rec
