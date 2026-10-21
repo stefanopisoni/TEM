@@ -28,6 +28,11 @@ but its bond is governed by the light cone of the specific observable.
 compressed.  Inversion never acts on a composed or already-truncated object,
 so it can neither be ill-conditioned nor inherit truncation error.  Every
 approximation in this module is an SVD governed by :mod:`tem.compress`.
+
+A layer's channel may instead be a :class:`tem.channels.MPOChannel` (a learned
+channel with its inverse, both as MPOs).  The observable-side routes then
+apply the adjoint ``(Lambda^-1)^dag``, the PTM transpose, which equals
+``Lambda^-1`` only for symmetric (e.g. Pauli-diagonal) channels.
 """
 
 from __future__ import annotations
@@ -60,8 +65,13 @@ def apply_ops(state, ops, policy, rep=PTM, inverse=False):
     return state
 
 
-def apply_channel(state, channel, n, policy, rep=PTM, inverse=False):
-    """Sweep the channel's bond-2 generator MPOs over a state MPS."""
+def apply_channel(state, channel, n, policy, rep=PTM, inverse=False,
+                  adjoint=False):
+    """Sweep the channel's bond-2 generator MPOs over a state MPS, or apply an
+    :class:`~tem.channels.MPOChannel` as one MPO.  ``adjoint`` selects the PTM
+    transpose; SPL channels are symmetric, so for them it changes nothing."""
+    if isinstance(channel, _ch.MPOChannel):
+        return policy.apply(channel.mpo(inverse=inverse, adjoint=adjoint), state)
     for g in channel:
         state = policy.apply(_ch.generator_mpo(g, n, rep, inverse=inverse),
                              state)
@@ -122,7 +132,8 @@ def _inverse_channel(state, channel, n, policy, rep, prebuilt):
         hit = prebuilt.get(id(channel))
         if hit is not None:
             return policy.apply(hit, state)
-    return apply_channel(state, channel, n, policy, rep, inverse=True)
+    return apply_channel(state, channel, n, policy, rep, inverse=True,
+                         adjoint=True)
 
 
 def apply_to_observable(obs_mps, circuit, plan, rep=PTM, noise_inverse=None):
@@ -172,7 +183,11 @@ def layer_mpo(ops, n, policy, rep=PTM, inverse=False):
 
 
 def channel_inverse_mpo(channel, n, policy, rep=PTM):
-    """Lambda^-1 = prod_k Lambda_k^-1 as one MPO.  Exact bond 4 for SPL."""
+    """The factor the observable-side recursion applies, (Lambda^-1)^dag, as
+    one MPO: prod_k Lambda_k^-1 for SPL (exact bond 4, and symmetric), the
+    transposed inverse MPO for an :class:`~tem.channels.MPOChannel`."""
+    if isinstance(channel, _ch.MPOChannel):
+        return channel.mpo(inverse=True, adjoint=True)
     M = rep.identity_mpo(n)
     for g in channel:
         M = policy.apply(_ch.generator_mpo(g, n, rep, inverse=True), M)

@@ -33,7 +33,13 @@ def _softmax_fixed(z, fixed):
 class DataModel:
     """Generic least-squares learning for a model given by `cores(theta)`
     and `random_theta(rng)`: residual, finite-difference Jacobian and a
-    multi-start fit."""
+    multi-start fit.  `pairs` (None = every pair) selects the pair blocks of
+    the data, in the layout of `ssp.local_vector(cores, pairs=pairs)`."""
+
+    pairs = None
+
+    def data(self, cores):
+        return local_vector(cores, pairs=self.pairs)
 
     def start_points(self, target, rng, starts):
         """Starting points of the multi-start fit; models with a data-driven
@@ -41,7 +47,7 @@ class DataModel:
         return (self.random_theta(rng) for _ in range(starts))
 
     def residual(self, theta, target, weights=None):
-        r = local_vector(self.cores(theta)) - target
+        r = self.data(self.cores(theta)) - target
         return r if weights is None else weights * r
 
     def jacobian(self, theta, h=1e-6):
@@ -51,8 +57,8 @@ class DataModel:
             tp, tm = theta.copy(), theta.copy()
             tp[j] += h
             tm[j] -= h
-            cols.append((local_vector(self.cores(tp)) -
-                         local_vector(self.cores(tm))) / (2 * h))
+            cols.append((self.data(self.cores(tp)) -
+                         self.data(self.cores(tm))) / (2 * h))
         return np.array(cols).T
 
     def fit(self, target, rng, starts=6, max_nfev=4000, stop_at=1e-12, weights=None,
@@ -85,8 +91,9 @@ class DataModel:
 
 
 class MarkovAnsatz(DataModel):
-    def __init__(self, n, chi, emission='vertex'):
+    def __init__(self, n, chi, emission='vertex', pairs=None):
         self.n, self.chi, self.emission = n, chi, emission
+        self.pairs = pairs
         self.n_local = [chi if (q == 0 or emission == 'vertex') else chi * chi
                         for q in range(n)]
         self.n_params = ((chi - 1) + (n - 1) * chi * (chi - 1)

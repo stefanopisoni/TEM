@@ -12,7 +12,8 @@ implementation until the extraction is complete.  Modules present so far:
     basis       PTM / Liouville conventions, and `Representation` -- the basis
                 carried on the phys-4 legs, with every primitive that depends
                 on it (states, gate superoperators, MPOs, the pairing)
-    channels    sparse Pauli-Lindblad noise and its exact analytic inverse
+    channels    sparse Pauli-Lindblad noise and its exact analytic inverse;
+                general channels given as MPOs (MPOChannel)
     circuit     noise-bearing layers, TFIM and RY-CZ builders
     observable  Pauli-sum observables
     map         the mitigation map: middle-out recursion, three routes
@@ -38,7 +39,7 @@ from . import (basis, channels, circuit, observable, map, povm,
                estimator, reference, diagnostics, sweep, paper, plot,
                weights, b3, compress, stabiliser)
 from .basis import Representation, PTM, VEC
-from .channels import SPLGenerator, SPLChannel
+from .channels import SPLGenerator, SPLChannel, MPOChannel
 from .circuit import Circuit, Layer
 from .observable import Observable
 from .map import MitigationMap
@@ -64,7 +65,7 @@ __all__ = [
     "estimator", "reference", "diagnostics", "sweep", "paper", "plot",
     "weights", "b3", "compress", "stabiliser",
     "Representation", "PTM", "VEC",
-    "SPLGenerator", "SPLChannel", "Circuit", "Layer", "Observable",
+    "SPLGenerator", "SPLChannel", "MPOChannel", "Circuit", "Layer", "Observable",
     "MitigationMap", "Frame", "PauliFrame", "SICFrame", "paper_frame",
     "PAPER_FRAME", "MemoryBudget",
     "SweepConfig", "SweepPoint", "trotter_sweep", "PAPER", "PaperConfig",

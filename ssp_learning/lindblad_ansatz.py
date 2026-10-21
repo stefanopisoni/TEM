@@ -23,17 +23,52 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from channels import lindblad_cores, lindblad_inverse_cores, rotation
-from ssp import local_vector
 from markov_ansatz import DataModel
 
 _TRIL = np.tril_indices(3)
 _TRIU = np.triu_indices(3)
 
 
+def column_groups(S):
+    """Greedy colouring of the columns of a sparsity pattern: the columns in
+    one group touch disjoint rows, so one function evaluation gives all of
+    their finite differences."""
+    S = S.tocsc()
+    groups, used = [], []
+    for j in range(S.shape[1]):
+        rows = set(S.indices[S.indptr[j]:S.indptr[j + 1]])
+        for g, u in zip(groups, used):
+            if not rows & u:
+                g.append(j)
+                u |= rows
+                break
+        else:
+            groups.append([j])
+            used.append(set(rows))
+    return groups
+
+
+def grouped_jacobian(fun, x, S, groups, h=1e-7):
+    """Dense forward-difference Jacobian of `fun` at x from one evaluation per
+    column group (see `column_groups`)."""
+    S = S.tocsc()
+    f0 = fun(x)
+    J = np.zeros((len(f0), len(x)))
+    for g in groups:
+        step = np.zeros_like(x)
+        step[g] = h * np.maximum(1.0, np.abs(x[g]))
+        df = fun(x + step) - f0
+        for j in g:
+            rows = S.indices[S.indptr[j]:S.indptr[j + 1]]
+            J[rows, j] = df[rows] / step[j]
+    return J
+
+
 class LindbladAnsatz(DataModel):
-    def __init__(self, n):
+    def __init__(self, n, pairs=None):
         self.n = n
         self.n_params = 9 * n + 9 * (n - 1)
+        self.pairs = pairs
 
     def unpack(self, theta):
         n = self.n
@@ -87,7 +122,8 @@ class LindbladAnsatz(DataModel):
         n = self.n
         one = data[1:1 + 9 * n].reshape(n, 3, 3)
         two_start = 1 + 9 * n
-        pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+        pairs = (self.pairs if self.pairs is not None
+                 else [(i, j) for i in range(n) for j in range(i + 1, n)])
         rots, loc, Rs, sdiag = [], [], [], []
         for q in range(n):
             U, sv, Vt = np.linalg.svd(one[q])
@@ -155,7 +191,7 @@ class LindbladAnsatz(DataModel):
             a, b = x.copy(), x.copy()
             a[j] += h
             b[j] -= h
-            cols.append((local_vector(self.cores_x(a)) - local_vector(self.cores_x(b))) / (2 * h))
+            cols.append((self.data(self.cores_x(a)) - self.data(self.cores_x(b))) / (2 * h))
         return np.array(cols).T
 
     def theta_from_x(self, x):
@@ -205,16 +241,49 @@ class LindbladAnsatz(DataModel):
         _, c, pair = self.unpack_x(x)
         return pair.min() >= 0 and min(np.linalg.eigvalsh(cq).min() for cq in c) >= 0
 
+    def jac_sparsity(self):
+        """Which data entries each parameter can change, the same pattern in
+        the x, z and theta coordinates: a block on the qubits S depends on the
+        local parameters of the qubits in S and on the rates of the edges that
+        meet S (vacuum blocks do not depend on any parameter)."""
+        from scipy.sparse import lil_matrix
+        n = self.n
+        pairs = (self.pairs if self.pairs is not None
+                 else [(i, j) for i in range(n) for j in range(i + 1, n)])
+        J = lil_matrix((1 + 9 * n + 81 * len(pairs), self.n_params), dtype=np.int8)
+
+        def cols(sites):
+            c = [9 * q + k for q in sites for k in range(9)]
+            for e in range(n - 1):
+                if e in sites or e + 1 in sites:
+                    c += [9 * n + 9 * e + k for k in range(9)]
+            return c
+
+        for q in range(n):
+            for r in range(1 + 9 * q, 1 + 9 * q + 9):
+                J[r, cols([q])] = 1
+        for k, (i, j) in enumerate(pairs):
+            cs = cols([i, j])
+            for r in range(1 + 9 * n + 81 * k, 1 + 9 * n + 81 * (k + 1)):
+                J[r, cs] = 1
+        return J.tocsr()
+
     def fit(self, target, rng, starts=4, max_nfev=2000, stop_at=1e-12, weights=None,
-            x0s=None, tol=1e-15):
+            x0s=None, tol=1e-15, sparse=None):
         """Fit in x from the data-driven start (then random starts if needed).
         If the optimum is not CPTP, project it onto the CPTP set and refit in z
         with the constraints as bounds.  The returned channel is CPTP whatever
         the data.  `weights` multiply the residuals (1 / standard deviation for
         noisy data).  `x0s`, if given, are starting points in theta and
         replace the default ones.  `tol` is the optimiser's xtol, ftol and
-        gtol; for noisy data a loose value suffices."""
+        gtol; for noisy data a loose value suffices.  `sparse` (default: more
+        than 10 qubits) uses the Jacobian's sparsity pattern, which makes the
+        cost of a finite-difference Jacobian independent of N."""
         from scipy.optimize import least_squares
+        if sparse is None:
+            sparse = self.n > 10
+        jopt = ({'jac_sparsity': self.jac_sparsity(), 'tr_solver': 'lsmr'} if sparse
+                else {})
         w = np.ones_like(target) if weights is None else weights
         norm = np.linalg.norm(w * target)
         best = None
@@ -222,9 +291,9 @@ class LindbladAnsatz(DataModel):
             x0s = self.start_points(target, rng, starts)
         starts_x = [self.x_from_theta(th) for th in x0s]
         for x0 in starts_x:
-            res = least_squares(lambda x: w * (local_vector(self.cores_x(x)) - target), x0,
+            res = least_squares(lambda x: w * (self.data(self.cores_x(x)) - target), x0,
                                 method='trf', jac='2-point', x_scale='jac', xtol=tol,
-                                ftol=tol, gtol=tol, max_nfev=max_nfev)
+                                ftol=tol, gtol=tol, max_nfev=max_nfev, **jopt)
             r = np.linalg.norm(res.fun) / norm
             if best is None or r < best[1]:
                 best = (res.x, r)
@@ -232,11 +301,19 @@ class LindbladAnsatz(DataModel):
                 break
         x = best[0]
         if not self.is_cptp_x(x):
+            fz = lambda z: w * (self.data(lindblad_cores(*self.unpack_z(z))) - target)  # noqa: E731
+            if sparse:
+                # the inexact sparse solver does not converge with many active
+                # bounds: grouped finite differences, then the exact solver
+                S = jopt['jac_sparsity']
+                groups = column_groups(S)
+                jac = lambda z: grouped_jacobian(fz, z, S, groups)  # noqa: E731
+            else:
+                jac = '2-point'
             res = least_squares(
-                lambda z: w * (local_vector(lindblad_cores(*self.unpack_z(z))) - target),
-                self.z_from_x(x), bounds=(self.z_lower_bounds(), np.inf), method='trf',
-                jac='2-point', x_scale=1.0, xtol=tol, ftol=tol, gtol=tol,
-                max_nfev=max_nfev)     # x_scale='jac' crawls when many bounds are active
+                fz, self.z_from_x(x), bounds=(self.z_lower_bounds(), np.inf), method='trf',
+                jac=jac, x_scale=1.0, xtol=tol, ftol=tol, gtol=tol,
+                max_nfev=max_nfev)   # x_scale='jac' crawls with many active bounds
             x = self.x_from_z(res.x)
         theta = self.theta_from_x(x)
         r = np.linalg.norm(self.residual(theta, target, weights)) / norm

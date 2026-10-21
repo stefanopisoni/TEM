@@ -9,7 +9,8 @@
 
 # The SSP learning study on QRC: Steps 1-2 (ssp_learning/run_learning.py,
 # the default), Step 3 (SSP_SCRIPT=run_shots.py) or the model-mismatch tests
-# (SSP_SCRIPT=run_mismatch.py).
+# (SSP_SCRIPT=run_mismatch.py) or the end-to-end protocol with TEM
+# (SSP_SCRIPT=run_protocol.py).
 #
 # Submit from the root of a checkout of the branch to run, e.g. a separate
 # worktree, so that the shared checkout used by other jobs is not touched:
@@ -32,7 +33,7 @@
 # skip the jobs already done.
 # SSP_GROUPS (space separated), empty = all: main n5 scaling generator for
 # run_learning.py; lindblad markov for run_shots.py; cross corrot nonssp for
-# run_mismatch.py.
+# run_mismatch.py; tem fig3 scale for run_protocol.py.
 # Memory: the dense Choi matrices of the main/n5 groups need ~1.5 GB per
 # worker at N = 5; the generator group needs well under 1 GB per worker.
 
@@ -46,6 +47,7 @@ case "${SCRIPT}" in
     run_learning.py) readonly RESULT=step12.json ;;
     run_shots.py)    readonly RESULT=step3.json ;;
     run_mismatch.py) readonly RESULT=mismatch.json ;;
+    run_protocol.py) readonly RESULT=protocol.json ;;
     *) echo "unknown SSP_SCRIPT=${SCRIPT}" >&2; exit 1 ;;
 esac
 

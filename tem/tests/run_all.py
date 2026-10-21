@@ -19,6 +19,7 @@ MODULES = [
     "tem.tests.test_weights",
     "tem.tests.test_b3",
     "tem.tests.test_map_estimator",
+    "tem.tests.test_mpo_channel",
     "tem.tests.test_sweep",
     "tem.tests.test_stabiliser",
     "tem.tests.test_paper_plot",

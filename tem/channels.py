@@ -313,3 +313,65 @@ def _generator_mpo_vec(gen, n, w):
                 arr[0, 0], arr[1, 1] = I_super, P_local
             arrays.append(arr)
     return qtn.MatrixProductOperator(arrays, shape="lrud")
+
+
+# --- general channels given as MPOs -------------------------------------------
+def cores_to_mpo(cores):
+    """quimb phys-4 MPO (shape 'lrud': up = output, down = input) from cores
+    ``A[l, a_out, a_in, r]`` in the PTM basis of :mod:`tem.basis`."""
+    arrays = []
+    for q, A in enumerate(cores):
+        B = np.asarray(A).transpose(0, 3, 1, 2)
+        if q == 0:
+            B = B[0]
+        elif q == len(cores) - 1:
+            B = B[:, 0]
+        arrays.append(B)
+    return qtn.MatrixProductOperator(arrays, shape="lrud")
+
+
+class MPOChannel:
+    """A noise channel that is not a product of commuting Pauli generators,
+    given by its PTM as an MPO together with the MPO of its inverse.
+
+    This is the form in which a learned channel arrives (``ssp_learning``: a
+    CPTP model fitted to two-qubit data, and its inverse).  ``forward`` and
+    ``inverse`` are lists of cores ``A[l, a_out, a_in, r]``.
+
+    **Adjoint.**  The observable-side routes need ``(Lambda^-1)^dag``, which in
+    the orthonormal Pauli basis is the transpose of the PTM.  An SPL channel is
+    diagonal, so the distinction never arose; a general channel (coherent
+    errors, correlated non-Pauli terms) is not symmetric, and using
+    ``Lambda^-1`` there gives a wrong answer.  :meth:`mpo` returns the right
+    object for each route.
+    """
+
+    def __init__(self, forward, inverse, label="learned"):
+        self.forward = [np.asarray(A) for A in forward]
+        self.inverse = [np.asarray(A) for A in inverse]
+        self.label = label
+
+    def mpo(self, inverse=False, adjoint=False):
+        cores = self.inverse if inverse else self.forward
+        if adjoint:
+            cores = [A.transpose(0, 2, 1, 3) for A in cores]
+        return cores_to_mpo(cores)
+
+    @property
+    def n_qubits(self):
+        return len(self.forward)
+
+    def bond(self, inverse=False):
+        cores = self.inverse if inverse else self.forward
+        return max(A.shape[3] for A in cores[:-1])
+
+    def __len__(self):
+        return 1
+
+    def __repr__(self):
+        return (f"MPOChannel({self.label!r}, n={self.n_qubits}, bond {self.bond()}, "
+                f"inverse bond {self.bond(inverse=True)})")
+
+    def to_dicts(self) -> list:
+        return [{"mpo_channel": self.label, "bond": self.bond(),
+                 "inverse_bond": self.bond(inverse=True)}]

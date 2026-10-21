@@ -247,6 +247,33 @@ def lindblad_channel(n, rng, eps=0.05):
             {'B': B, 'c': c, 'pair': pair, 'rot': rots})
 
 
+#: Rate distributions (mean, sd) of the TEM paper's Appendix O: the Fig. 3
+#: (TFIM) noise and the Fig. 4 (stabiliser) noise, before its calibration.
+FIG3_RATES = {'single': (1e-3, 9e-4), 'pair': (4e-4, 6e-4)}
+FIG4_RATES = {'single': (6.67e-5, 6.67e-5), 'pair': (2.22e-5, 2.22e-5)}
+
+
+def device_channel(n, rng, scale=1.0, coherent=0.005, rates='fig3'):
+    """Device-like SSP noise, an instance of the SSP Lindblad model.
+
+    Pair rates on every nearest-neighbour edge and single-qubit dephasing
+    rates drawn from the distributions of the TEM paper's Appendix O
+    (`rates` = 'fig3': weight 1 N(1e-3, 9e-4), weight 2 N(4e-4, 6e-4);
+    'fig4': N(6.67e-5, 6.67e-5) and N(2.22e-5, 2.22e-5); negatives set to 0),
+    times `scale`.  Unlike the paper's Pauli noise, each qubit dephases about
+    randomly tilted axes (Kossakowski matrix R diag(rates) R^T) and has a
+    coherent over-rotation with angles ~ N(0, coherent * scale): errors that
+    survive without Pauli twirling, and that keep the PTM non-diagonal."""
+    dist = {'fig3': FIG3_RATES, 'fig4': FIG4_RATES}[rates]
+    single = np.clip(rng.normal(*dist['single'], size=(n, 3)), 0, None) * scale
+    pair = np.clip(rng.normal(*dist['pair'], size=(n - 1, 3, 3)), 0, None) * scale
+    tilts = [rotation(rng.normal(size=3)) for _ in range(n)]
+    c = np.array([R @ np.diag(r) @ R.T for R, r in zip(tilts, single)])
+    rots = rng.normal(scale=coherent * scale, size=(n, 3))
+    return (compress(lindblad_cores(rots, c, pair)),
+            {'c': c, 'pair': pair, 'rot': rots, 'single': single})
+
+
 def product_channel(n, rng, eps=0.05):
     return markov_channel(n, 1, rng, eps)
 
@@ -263,6 +290,8 @@ def make(family, n, rng, **kw):
         c, p = pauli_lindblad_channel(n, rng, **kw)
     elif family == 'lindblad':
         c, p = lindblad_channel(n, rng, **kw)
+    elif family == 'device':
+        c, p = device_channel(n, rng, **kw)
     else:
         raise ValueError(family)
     c = compress(c)

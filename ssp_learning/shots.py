@@ -34,17 +34,24 @@ def pairs(n):
     return [(i, j) for i in range(n) for j in range(i + 1, n)]
 
 
-def sample_data(data, n, shots, rng):
+def sample_data(data, n, shots, rng, pair_list=None):
     """Shot-noise estimate of the two-qubit data vector `data` (layout of
-    `ssp.local_vector`) with `shots` shots per setting.
+    `ssp.local_vector`, with `pair_list` as its pairs; None = every pair)
+    with `shots` shots per setting.
 
     Returns (estimate, counts), counts[k] = number of shots behind entry k
-    (0 for the trace entry, which is known exactly)."""
+    (0 for the trace entry, which is known exactly).  A one-qubit entry pools
+    the 9 shots-per-setting groups of every listed pair containing its qubit,
+    so every qubit must be in at least one pair."""
+    pair_list = pairs(n) if pair_list is None else pair_list
     one = data[1:1 + 9 * n].reshape(n, 3, 3)                  # [M, P]
     two = data[1 + 9 * n:].reshape(-1, 3, 3, 3, 3)            # [M_i, M_j, P_i, P_j]
     sum_one = np.zeros((n, 3, 3))
+    deg = np.zeros(n, dtype=int)
     est_two = np.empty_like(two)
-    for k, (i, j) in enumerate(pairs(n)):
+    for k, (i, j) in enumerate(pair_list):
+        deg[i] += 1
+        deg[j] += 1
         ei = one[i][:, None, :, None]
         ej = one[j][None, :, None, :]
         eij = two[k]
@@ -55,9 +62,12 @@ def sample_data(data, n, shots, rng):
         est_two[k] = (c @ (_U * _V)) / shots
         sum_one[i] += (c @ _U).sum(axis=(1, 3))
         sum_one[j] += (c @ _V).sum(axis=(0, 2))
-    n_one = 9 * (n - 1) * shots
-    est = np.concatenate([[data[0]], (sum_one / n_one).ravel(), est_two.ravel()])
-    counts = np.concatenate([[0], np.full(9 * n, n_one), np.full(est_two.size, shots)])
+    if deg.min() == 0:
+        raise ValueError('every qubit must be in at least one measured pair')
+    n_one = 9 * deg * shots
+    est = np.concatenate([[data[0]], (sum_one / n_one[:, None, None]).ravel(),
+                          est_two.ravel()])
+    counts = np.concatenate([[0], np.repeat(n_one, 9), np.full(est_two.size, shots)])
     return est, counts
 
 
@@ -142,8 +152,28 @@ def sample_data_general(cores, shots, rng):
     return est, counts, {'chi2': chi2, 'dof': dof, 'p': float(chi2_dist.sf(chi2, dof))}
 
 
-def total_shots(n, shots):
-    return 81 * shots * len(pairs(n))
+def total_shots(n, shots, pair_list=None):
+    """Shots with the pairs measured one at a time."""
+    return 81 * shots * len(pairs(n) if pair_list is None else pair_list)
+
+
+def nearest_neighbour_pairs(n):
+    return [(q, q + 1) for q in range(n - 1)]
+
+
+def parallel_rounds(pair_list):
+    """Group pairs into rounds of disjoint pairs (greedy edge colouring); a
+    round measures all its pairs in the same shots.  Nearest-neighbour pairs
+    on a chain need two rounds, whatever N."""
+    rounds = []
+    for p in pair_list:
+        for r in rounds:
+            if all(not set(p) & set(o) for o in r):
+                r.append(p)
+                break
+        else:
+            rounds.append([p])
+    return rounds
 
 
 def weights(model, counts):
