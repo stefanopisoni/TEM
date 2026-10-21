@@ -27,6 +27,9 @@ Groups:
          through the true noisy circuit.  One record per depth and piece
          (true noise, or the noise learned from K = 10^5 ... 10^8 or exact
          data), so a long run keeps what it has finished.
+  bond   TEM's cost with non-Pauli noise: the Fig. 4 circuit at n = 20, depth
+         5 ... 20, bond 512, true noise, and its Pauli twirl (the diagonal of
+         its PTM) as a control: bond of B and the TEM value (ideal 1).
   scale  Learning only, device-like noise (scale 1), N = 10 ... 100, from
          nearest-neighbour data in two parallel rounds: channel error,
          residual noise, chi^2, fit time.
@@ -62,6 +65,7 @@ SHOTS = (10 ** 3, 10 ** 4, 10 ** 5, 10 ** 6, 10 ** 7)
 REPS = 3
 N_TEM, STEPS, CHI = 8, 5, 256
 TFIM = dict(h=1.0, J=0.5236, dt=0.5)        # the paper's Fig. 3 parameters
+FIG4_TRUTH = {'family': 'device', 'scale': 1.0, 'rates': 'fig4', 'coherent': 3e-4}
 
 
 def jobs():
@@ -86,11 +90,15 @@ def jobs():
     seed += 1
     for depth in (5, 10):
         for part in ('true',) + SHOTS[2:] + (10 ** 8, 'exact'):
-            out.append(dict(group='fig4', truth={'family': 'device', 'scale': 1.0,
-                                                 'rates': 'fig4', 'coherent': 3e-4},
-                            n=100, seed=seed, depth=depth, chi=512, part=part))
+            out.append(dict(group='fig4', truth=FIG4_TRUTH, n=100, seed=seed, depth=depth,
+                            chi=512, part=part))
     for n in (10, 20, 50, 100):
         add('scale', {'family': 'device', 'scale': 1.0}, n, 2)
+    seed += 1
+    for depth in (5, 10, 15, 20):
+        for part in ('ssp', 'pauli'):
+            out.append(dict(group='bond', truth=FIG4_TRUTH, n=20, seed=seed, depth=depth,
+                            chi=512, part=part))
     return out
 
 
@@ -169,6 +177,27 @@ def run_tem(job):
     return rec
 
 
+def on_zero(B, n):
+    """<0|B|0> = Tr[B |0><0|^n]: the sum of B's coefficients on {I, Z}^n,
+    by an explicit left-to-right sweep (quimb's searched contraction
+    overruns numpy's 64-dimension limit at n = 100)."""
+    from tem.estimator import mps_to_lrp_arrays
+    acc = np.ones(1)
+    for A in mps_to_lrp_arrays(B, n):
+        acc = acc @ (A[:, :, 0] + A[:, :, 3])
+    return float(np.real(acc.reshape(-1)[0]))
+
+
+def back_through_noisy(B, circ, n, plan):
+    """N^dag(B): the observable B pushed back through the noisy circuit."""
+    from tem import map as tmap
+    from tem.basis import PTM
+    for L in reversed(circ.layers):
+        B = tmap.apply_channel(B, L.channel, n, plan.observable, PTM, adjoint=True)
+        B = tmap.apply_ops(B, L.ops, plan.gate_split, PTM, inverse=True)
+    return B
+
+
 def run_fig4(job):
     from tem import channels as tch, map as tmap, stabiliser as st
     from tem.basis import PTM
@@ -179,31 +208,14 @@ def run_fig4(job):
     idn = ssp.identity_cores(n)
     rec = dict(job, noise=ssp.distance(E, idn) / ssp.frobenius(idn), runs=[])
     plan = legacy_core(chi, cutoff=1e-12)
-
-    def on_zero(B):
-        """<0|B|0> = Tr[B |0><0|^n]: the sum of B's coefficients on {I, Z}^n,
-        by an explicit left-to-right sweep (quimb's searched contraction
-        overruns numpy's 64-dimension limit at n = 100)."""
-        from tem.estimator import mps_to_lrp_arrays
-        acc = np.ones(1)
-        for A in mps_to_lrp_arrays(B, n):
-            acc = acc @ (A[:, :, 0] + A[:, :, 3])
-        return float(np.real(acc.reshape(-1)[0]))
-
-    def back_through_noisy(B, circ):
-        for L in reversed(circ.layers):
-            B = tmap.apply_channel(B, L.channel, n, plan.observable, PTM, adjoint=True)
-            B = tmap.apply_ops(B, L.ops, plan.gate_split, PTM, inverse=True)
-        return B
-
     true = tch.MPOChannel(E, Einv, 'true')
     circ = st.brickwork(n, depth, true, true)
     obs = st.layer_strings(circ, st.z_string(n))[0][depth - 1].as_observable().as_mps(n, PTM)
     if part == 'true':
-        rec['noisy'] = on_zero(back_through_noisy(obs.copy(), circ))
+        rec['noisy'] = on_zero(back_through_noisy(obs.copy(), circ, n, plan), n)
         B = tmap.apply_to_observable(obs.copy(), circ, plan)
         rec['bond_true'] = B.max_bond()
-        rec['tem_true'] = on_zero(back_through_noisy(B, circ))
+        rec['tem_true'] = on_zero(back_through_noisy(B, circ, n, plan), n)
         return rec
     K = None if part == 'exact' else part
     r_rng = np.random.default_rng([job['seed'], K or 0])
@@ -215,9 +227,33 @@ def run_fig4(job):
     t = time.time()
     B = tmap.apply_to_observable(obs.copy(), st.brickwork(n, depth, lc, lc), plan)
     r['bond'] = B.max_bond()
-    r['tem'] = on_zero(back_through_noisy(B, circ))
+    r['tem'] = on_zero(back_through_noisy(B, circ, n, plan), n)
     r['tem_seconds'] = time.time() - t
     rec['runs'].append(r)
+    return rec
+
+
+def run_bond(job):
+    from tem import channels as tch, map as tmap, stabiliser as st
+    from tem.basis import PTM
+    from tem.compress import legacy_core
+    n, depth = job['n'], job['depth']
+    rng = np.random.default_rng(job['seed'])
+    E, Einv = true_channel(job['truth'], n, rng)
+    if job['part'] == 'pauli':
+        E = [np.einsum('labr,ab->labr', A, np.eye(A.shape[1])) for A in E]
+        Einv = ssp.inverse(E)
+    plan = legacy_core(job['chi'], cutoff=1e-12)
+    true = tch.MPOChannel(E, Einv, job['part'])
+    circ = st.brickwork(n, depth, true, true)
+    obs = st.layer_strings(circ, st.z_string(n))[0][depth - 1].as_observable().as_mps(n, PTM)
+    rec = dict(job, runs=[])
+    rec['noisy'] = on_zero(back_through_noisy(obs.copy(), circ, n, plan), n)
+    t = time.time()
+    B = tmap.apply_to_observable(obs.copy(), circ, plan)
+    rec['bond_true'] = B.max_bond()
+    rec['tem_true'] = on_zero(back_through_noisy(B, circ, n, plan), n)
+    rec['tem_seconds'] = time.time() - t
     return rec
 
 
@@ -240,7 +276,7 @@ def run_scale(job):
 
 def run(job):
     t0 = time.time()
-    rec = {'scale': run_scale, 'fig4': run_fig4}.get(job['group'], run_tem)(job)
+    rec = {'scale': run_scale, 'fig4': run_fig4, 'bond': run_bond}.get(job['group'], run_tem)(job)
     rec['seconds'] = time.time() - t0
     return rec
 

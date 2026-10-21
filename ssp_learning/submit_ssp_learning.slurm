@@ -33,7 +33,7 @@
 # skip the jobs already done.
 # SSP_GROUPS (space separated), empty = all: main n5 scaling generator for
 # run_learning.py; lindblad markov for run_shots.py; cross corrot nonssp for
-# run_mismatch.py; tem fig3 scale for run_protocol.py.
+# run_mismatch.py; tem fig3 fig4 scale bond for run_protocol.py.
 # Memory: the dense Choi matrices of the main/n5 groups need ~1.5 GB per
 # worker at N = 5; the generator group needs well under 1 GB per worker.
 
