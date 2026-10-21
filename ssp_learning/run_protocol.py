@@ -24,7 +24,9 @@ Groups:
          Non-Pauli noise makes B = M^dag(O_L) spread (bond 157 at depth 10,
          against 1 for Pauli noise), so depth is limited to what bond 512
          holds exactly.  The TEM value is <0| N^dag(B) |0>: B pushed back
-         through the true noisy circuit.
+         through the true noisy circuit.  One record per depth and piece
+         (true noise, or the noise learned from K = 10^5 ... 10^8 or exact
+         data), so a long run keeps what it has finished.
   scale  Learning only, device-like noise (scale 1), N = 10 ... 100, from
          nearest-neighbour data in two parallel rounds: channel error,
          residual noise, chi^2, fit time.
@@ -78,8 +80,15 @@ def jobs():
         add('tem', truth, N_TEM, 2, steps=STEPS, chi=CHI, shots=SHOTS, reps=REPS)
     add('fig3', {'family': 'device', 'scale': 1.0}, 10, 1, steps=5, chi=400,
         shots=SHOTS[1:], reps=1)
-    add('fig4', {'family': 'device', 'scale': 1.0, 'rates': 'fig4', 'coherent': 3e-4},
-        100, 1, depths=(5, 10), chi=512, shots=SHOTS[2:] + (10 ** 8,), reps=1)
+    # Fig. 4 in pieces, one channel (one seed): per depth, the noisy and
+    # true-noise TEM values ('true'), and TEM with the noise learned from K
+    # shots per setting or from exact data ('exact'), each saved on its own.
+    seed += 1
+    for depth in (5, 10):
+        for part in ('true',) + SHOTS[2:] + (10 ** 8, 'exact'):
+            out.append(dict(group='fig4', truth={'family': 'device', 'scale': 1.0,
+                                                 'rates': 'fig4', 'coherent': 3e-4},
+                            n=100, seed=seed, depth=depth, chi=512, part=part))
     for n in (10, 20, 50, 100):
         add('scale', {'family': 'device', 'scale': 1.0}, n, 2)
     return out
@@ -164,12 +173,13 @@ def run_fig4(job):
     from tem import channels as tch, map as tmap, stabiliser as st
     from tem.basis import PTM
     from tem.compress import legacy_core
-    n, chi = job['n'], job['chi']
+    n, chi, depth, part = job['n'], job['chi'], job['depth'], job['part']
     rng = np.random.default_rng(job['seed'])
     E, Einv = true_channel(job['truth'], n, rng)
     idn = ssp.identity_cores(n)
-    rec = dict(job, noise=ssp.distance(E, idn) / ssp.frobenius(idn))
+    rec = dict(job, noise=ssp.distance(E, idn) / ssp.frobenius(idn), runs=[])
     plan = legacy_core(chi, cutoff=1e-12)
+
     def on_zero(B):
         """<0|B|0> = Tr[B |0><0|^n]: the sum of B's coefficients on {I, Z}^n,
         by an explicit left-to-right sweep (quimb's searched contraction
@@ -187,32 +197,27 @@ def run_fig4(job):
         return B
 
     true = tch.MPOChannel(E, Einv, 'true')
-    circs, obs = {}, {}
-    rec['noisy'], rec['tem_true'], rec['bond_true'] = [], [], []
-    for depth in job['depths']:
-        c = st.brickwork(n, depth, true, true)
-        circs[depth] = c
-        obs[depth] = st.layer_strings(c, st.z_string(n))[0][depth - 1].as_observable().as_mps(n, PTM)
-        rec['noisy'].append(on_zero(back_through_noisy(obs[depth].copy(), c)))
-        B = tmap.apply_to_observable(obs[depth].copy(), c, plan)
-        rec['bond_true'].append(B.max_bond())
-        rec['tem_true'].append(on_zero(back_through_noisy(B, c)))
-    rec['runs'] = []
-    for K in tuple(job['shots']) + (None,):
-        r_rng = np.random.default_rng([job['seed'], K or 0])
-        data, learned = P.characterise(E, K, r_rng, model='lindblad', exact=K is None)
-        r = {'shots': K, 'rep': 0, 'total_shots': data.total_shots(),
-             'chi2_dof': learned.chi2_dof, 'fit_seconds': learned.seconds,
-             **P.assess(learned, E), 'tem': [], 'bond': []}
-        lc = tch.MPOChannel(learned.cores, learned.inverse)
-        t = time.time()
-        for depth in job['depths']:
-            cl = st.brickwork(n, depth, lc, lc)
-            B = tmap.apply_to_observable(obs[depth].copy(), cl, plan)
-            r['bond'].append(B.max_bond())
-            r['tem'].append(on_zero(back_through_noisy(B, circs[depth])))
-        r['tem_seconds'] = time.time() - t
-        rec['runs'].append(r)
+    circ = st.brickwork(n, depth, true, true)
+    obs = st.layer_strings(circ, st.z_string(n))[0][depth - 1].as_observable().as_mps(n, PTM)
+    if part == 'true':
+        rec['noisy'] = on_zero(back_through_noisy(obs.copy(), circ))
+        B = tmap.apply_to_observable(obs.copy(), circ, plan)
+        rec['bond_true'] = B.max_bond()
+        rec['tem_true'] = on_zero(back_through_noisy(B, circ))
+        return rec
+    K = None if part == 'exact' else part
+    r_rng = np.random.default_rng([job['seed'], K or 0])
+    data, learned = P.characterise(E, K, r_rng, model='lindblad', exact=K is None)
+    r = {'shots': K, 'rep': 0, 'total_shots': data.total_shots(),
+         'chi2_dof': learned.chi2_dof, 'fit_seconds': learned.seconds,
+         **P.assess(learned, E)}
+    lc = tch.MPOChannel(learned.cores, learned.inverse)
+    t = time.time()
+    B = tmap.apply_to_observable(obs.copy(), st.brickwork(n, depth, lc, lc), plan)
+    r['bond'] = B.max_bond()
+    r['tem'] = on_zero(back_through_noisy(B, circ))
+    r['tem_seconds'] = time.time() - t
+    rec['runs'].append(r)
     return rec
 
 
@@ -241,7 +246,8 @@ def run(job):
 
 
 def key(job):
-    return (job['group'], json.dumps(job['truth'], sort_keys=True), job['n'], job['seed'])
+    return (job['group'], json.dumps(job['truth'], sort_keys=True), job['n'], job['seed'],
+            job.get('depth'), job.get('part'))
 
 
 def safe_run(job):
@@ -257,7 +263,8 @@ def main():
     todo = jobs()
     if len(sys.argv) > 1:
         todo = [j for j in todo if j['group'] in sys.argv[1:]]
-    todo.sort(key=lambda j: -{'fig3': 1000, 'fig4': 900, 'tem': 60}.get(j['group'], j['n']))
+    todo.sort(key=lambda j: -{'fig3': 1000, 'fig4': 900 + j.get('depth', 0),
+                              'tem': 60}.get(j['group'], j['n']))
     path = os.environ.get('SSP_RESULTS', os.path.join(HERE, 'results', 'protocol.json'))
     results = []
     if os.path.exists(path):
@@ -270,6 +277,8 @@ def main():
         for rec in pool.imap_unordered(safe_run, todo):
             results.append(rec)
             msg = f"[{len(results)}] {rec['group']} {rec['truth']} N={rec['n']}"
+            if 'part' in rec:
+                msg += f" depth={rec['depth']} part={rec['part']}"
             if 'error' in rec:
                 print(msg + ' FAILED ' + rec['error'], flush=True)
                 print(rec.get('trace', ''), flush=True)
